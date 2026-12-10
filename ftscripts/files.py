@@ -563,6 +563,74 @@ def _sha256_uncached(file_path):
     return sha256.hexdigest()
 
 
+def _strip_presentation(tree):
+    """Remove what only reports progress from a module's syntax tree: docstrings,
+    print(...) and logging.<level>(...) statements, and tqdm(...) wrappers (replaced
+    by the iterable they wrap). pass statements are dropped too, so a block that only
+    reported progress compares equal to an empty one."""
+    import ast
+
+    def is_report(node):
+        if not isinstance(node, ast.Expr):
+            return False
+        value = node.value
+        if isinstance(value, ast.Constant) and isinstance(value.value, str):
+            return True  # docstring or bare string
+        if not isinstance(value, ast.Call):
+            return False
+        func = value.func
+        if isinstance(func, ast.Name) and func.id == 'print':
+            return True
+        return (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
+                and func.value.id in ('logging', 'logger'))
+
+    class Strip(ast.NodeTransformer):
+        def generic_visit(self, node):
+            super().generic_visit(node)
+            for field in ('body', 'orelse', 'finalbody'):
+                block = getattr(node, field, None)
+                if isinstance(block, list) and block and all(isinstance(item, ast.stmt) for item in block):
+                    kept = [item for item in block if not is_report(item) and not isinstance(item, ast.Pass)]
+                    setattr(node, field, kept or ([ast.Pass()] if field == 'body' else []))
+            return node
+
+        def visit_Call(self, node):
+            self.generic_visit(node)
+            func = node.func
+            name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
+            if name == 'tqdm' and node.args:
+                return node.args[0]
+            return node
+
+    return Strip().visit(tree)
+
+
+def code_fingerprint(file_path):
+    """
+    Digest of a Python module's logic, for cache keys.
+
+    Messages and progress bars (print, logging calls, tqdm wrappers, docstrings) and
+    formatting are left out, so changing how a step reports progress does not
+    invalidate results computed by the same code. Falls back to the file checksum
+    if the module cannot be parsed.
+
+    :param file_path: Path to the .py file.
+    :return: Hexadecimal SHA-256 digest.
+    """
+    import ast
+
+    def compute(path):
+        with open(path, encoding='utf-8') as handle:
+            source = handle.read()
+        try:
+            tree = _strip_presentation(ast.parse(source))
+        except SyntaxError:
+            return hashlib.sha256(source.encode()).hexdigest()
+        return hashlib.sha256(ast.dump(tree, include_attributes=False).encode()).hexdigest()
+
+    return cached_by_stat('code_fingerprint_v2', file_path, compute)
+
+
 def sha256_file(file_path):
     """
     Calculates the SHA-256 checksum of a file.
