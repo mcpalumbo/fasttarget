@@ -9,6 +9,7 @@ import tempfile
 from Bio import SeqIO
 import multiprocessing
 from pathlib import Path
+from collections import defaultdict
 from Bio.PDB import PDBParser, PDBIO, Select
 from ftscripts import programs, files, metadata
 import databases
@@ -2017,7 +2018,7 @@ def create_summary_structure_file(output_path, organism_name, resolution_cutoff=
                 print(f'No structure data found for {locus_tag}')
 
         else:
-            print(f'Structure summary table already exists for {locus_tag}.')
+            logging.info(f'Structure summary table already exists for {locus_tag}.')
 
 
 ##  ------------------- Download structures functions ------------------- ## 
@@ -2600,7 +2601,7 @@ def get_chain_all_pdbs_for_locus(locus_tag, locus_dir):
                         f'Failed to extract chains {chain_ids} from {pdb_file_path}: {e}'
                     )
             else:
-                print(f'  Chain file already exists: {output_chain_file}')
+                logging.info(f'  Chain file already exists: {output_chain_file}')
 
         elif cif_valid:
             if not files.file_check(output_chain_file):
@@ -2614,7 +2615,7 @@ def get_chain_all_pdbs_for_locus(locus_tag, locus_dir):
                         f'Failed to extract chains {chain_ids} from {cif_file_path}: {e}'
                     )
             else:
-                print(f'  Chain file already exists: {output_chain_file}')
+                logging.info(f'  Chain file already exists: {output_chain_file}')
 
         else:
             print(
@@ -2675,7 +2676,7 @@ def get_chain_reference_structure_for_locus (locus_tag, locus_dir):
         ref_rows = summary_df[summary_df['is_reference'] == True]
 
         if ref_rows.empty:
-            print(f'  Warning: No reference structure found for locus_tag {locus_tag}.')
+            logging.info(f'  Warning: No reference structure found for locus_tag {locus_tag}.')
             return
         
         if len(ref_rows) > 1:
@@ -2752,7 +2753,7 @@ def get_chain_reference_structure_for_locus (locus_tag, locus_dir):
                     except Exception as e:
                         logging.exception(f'Failed to extract chain(s) {chain_ids} from {pdb_file_path}: {e}')
                 else:
-                    print(f'  Chain file already exists: {output_chain_file}')
+                    logging.info(f'  Chain file already exists: {output_chain_file}')
             elif cif_valid:
                 # Use CIF file if PDB not available (common for cryo-EM)
                 if not files.file_check(output_chain_file):
@@ -2762,7 +2763,7 @@ def get_chain_reference_structure_for_locus (locus_tag, locus_dir):
                     except Exception as e:
                         logging.exception(f'Failed to extract chain(s) {chain_ids} from {cif_file_path}: {e}')
                 else:
-                    print(f'  Chain file already exists: {output_chain_file}')
+                    logging.info(f'  Chain file already exists: {output_chain_file}')
             else:
                 print(f'  ERROR: Neither PDB nor CIF file found (or files are empty) for {struct_id} in locus_tag {locus_tag}.')
                 if files.file_check(pdb_file_path):
@@ -2857,11 +2858,100 @@ def observed_chain_coverage(structure_file, chain_ids, seq_len):
     return min(100.0, observed / float(seq_len) * 100.0)
 
 
-def validate_reference_structure_for_locus(locus_tag, locus_dir, resolution_cutoff=3.5, coverage_cutoff=40.0, strain_accession=None):
+def _sequence_references(structure_file):
+    """
+    Sequence-database segments of a PDB entry: list of (chain, db, accession, length).
+
+    Read from DBREF/DBREF1/DBREF2 records (.pdb) or struct_ref/struct_ref_seq (.cif).
+    """
+    segments = []
+    if structure_file.endswith('.cif'):
+        import io
+        from Bio.PDB.MMCIF2Dict import MMCIF2Dict
+        # struct_ref* precede the coordinates; parsing a whole cryo-EM entry is slow
+        header = []
+        with open(structure_file, errors='replace') as handle:
+            for line in handle:
+                if line.startswith('_atom_site.'):
+                    break
+                header.append(line)
+        while header and header[-1].strip() in ('loop_', '#', ''):
+            header.pop()
+        data = MMCIF2Dict(io.StringIO(''.join(header)))
+
+        def column(key):
+            value = data.get(key, [])
+            return value if isinstance(value, list) else [value]
+
+        refs = {ref_id: (db, acc) for ref_id, db, acc in zip(
+            column('_struct_ref.id'), column('_struct_ref.db_name'), column('_struct_ref.pdbx_db_accession'))}
+        for ref_id, chain, begin, end in zip(
+                column('_struct_ref_seq.ref_id'), column('_struct_ref_seq.pdbx_strand_id'),
+                column('_struct_ref_seq.seq_align_beg'), column('_struct_ref_seq.seq_align_end')):
+            db, acc = refs.get(ref_id, ('?', '?'))
+            try:
+                length = int(end) - int(begin) + 1
+            except ValueError:
+                length = 0
+            segments.append((chain, db, acc, length))
+        return segments
+
+    def span(line):
+        try:
+            return int(line[20:24]) - int(line[14:18]) + 1
+        except ValueError:
+            return 0
+
+    pending = {}  # DBREF1 waits for its DBREF2, which holds the database and accession
+    with open(structure_file, errors='replace') as handle:
+        for line in handle:
+            if line.startswith(('ATOM', 'HETATM', 'MODEL')):
+                break
+            if line.startswith('DBREF1'):
+                pending[line[12]] = span(line)
+            elif line.startswith('DBREF2'):
+                db = 'UNP' if line[18:40].strip() else '?'
+                segments.append((line[12], db, line[18:40].strip(), pending.pop(line[12], 0)))
+            elif line.startswith('DBREF '):
+                segments.append((line[12], line[26:32].strip(), line[33:41].strip(), span(line)))
+    return segments
+
+
+def chimeric_chains(structure_file, chain_ids, min_segment=10):
+    """
+    Chains of an entry built from more than one protein: fusions (MBP, T4L, GFP...)
+    and chimeras such as 5XEC, where each chain joins P. aeruginosa cytochrome c551
+    with H. thermophilus c552.
+
+    A chain is chimeric when its sequence-database segments of at least min_segment
+    residues point to two or more different entries. The accession alone is not
+    compared with the UniProt of the row: many entries map the same protein to
+    another strain's UniProt, to GenBank or to the PDB itself. Self-references
+    (db 'PDB', synthetic or unmapped sequence) are ignored.
+
+    :return: Dict chain -> sorted list of (db, accession), empty when no chain is chimeric
+             or the entry cannot be read.
+    """
+    if not structure_file or not os.path.isfile(structure_file):
+        return {}
+    try:
+        segments = _sequence_references(structure_file)
+    except Exception as e:
+        logging.warning(f'Could not read sequence references of {structure_file}: {e}')
+        return {}
+    sources = defaultdict(set)
+    for chain, db, acc, length in segments:
+        if chain in chain_ids and db != 'PDB' and length >= min_segment:
+            sources[chain].add((db, acc))
+    return {chain: sorted(v) for chain, v in sources.items() if len(v) > 1}
+
+
+def validate_reference_structure_for_locus(locus_tag, locus_dir, resolution_cutoff=3.5, coverage_cutoff=40.0, strain_accession=None,
+                                           pdb_references_only=False):
     """
     Check the reference structure of a locus against what was actually downloaded.
 
-    Two cases the summary cannot see when it is built, before any download:
+    Three cases the summary cannot see when it is built, before any download:
       1) A PDB reference whose resolved residues cover less than coverage_cutoff
          (UniProt lists the construct range, not the modelled one). Every PDB row
          gets an observed_coverage column, and the reference is selected again with
@@ -2869,6 +2959,8 @@ def validate_reference_structure_for_locus(locus_tag, locus_dir, resolution_cuto
       2) No reference row at all, because the AlphaFold row chosen as reference was
          removed after a 404 (download_single_structure). The reference is selected
          again among the remaining rows.
+      3) A PDB reference whose chains are chimeras or fusions with another protein
+         (chimeric_chains). Such rows get chimeric=True and are not eligible.
     When the new choice needs an AlphaFold model the summary lacks, AlphaFold rows
     are added (strain accession first) and downloaded. If no AlphaFold model exists,
     the previous PDB reference is kept, with a warning.
@@ -2878,6 +2970,9 @@ def validate_reference_structure_for_locus(locus_tag, locus_dir, resolution_cuto
     :param resolution_cutoff: Maximum resolution (Å) for a PDB reference.
     :param coverage_cutoff: Minimum observed coverage (%) for a PDB reference.
     :param strain_accession: UniProt accession of the strain proteome for this locus.
+    :param pdb_references_only: Only check loci whose reference is a PDB; loci without
+        a reference row are left untouched (re-checks of an existing run, where such
+        loci may hold models added outside the pipeline, e.g. manual AF3 models).
     :return: True if the summary was changed.
     """
     summary_path = os.path.join(locus_dir, f"{locus_tag}_structure_summary.tsv")
@@ -2893,6 +2988,11 @@ def validate_reference_structure_for_locus(locus_tag, locus_dir, resolution_cuto
         if 'observed_coverage' not in table.columns:
             table['observed_coverage'] = float('nan')
         table['observed_coverage'] = pd.to_numeric(table['observed_coverage'], errors='coerce')
+        if 'chimeric' not in table.columns:
+            table['chimeric'] = None
+        table['chimeric'] = table['chimeric'].map(
+            lambda v: None if v is None or (not isinstance(v, str) and pd.isna(v)) or str(v).strip() == ''
+            else str(v).strip().lower() in ('true', '1', 'yes')).astype(object)
         return table.reset_index(drop=True)
 
     df = read_summary()
@@ -2902,20 +3002,38 @@ def validate_reference_structure_for_locus(locus_tag, locus_dir, resolution_cuto
         return False  # no structure at all ("No structure found")
     ref_rows = df.index[df['is_reference']].tolist()
     old_ref = ref_rows[0] if ref_rows else None
+    if old_ref is None and pdb_references_only:
+        return False
     if old_ref is not None and df.at[old_ref, 'structure_type'] != 'PDB':
         return False  # AlphaFold/ColabFold reference: nothing to check
+
+    def entry_path(row):
+        uniprot_dir = os.path.join(locus_dir, str(row['uniprot_id']))
+        for ext in ('.pdb', '.cif'):
+            candidate = os.path.join(uniprot_dir, f"PDB_{row['structure_id']}{ext}")
+            if files.file_check(candidate):
+                return candidate
+        return None
+
+    def chimeric_for(idx):
+        row = df.loc[idx]
+        if row['chimeric'] is not None:
+            return row['chimeric']
+        path = entry_path(row)
+        if path is None:
+            return False
+        found = chimeric_chains(path, parse_chain_field(row['chain']))
+        if found:
+            print(f"  {locus_tag}: PDB {row['structure_id']} is a chimera/fusion "
+                  f"({'; '.join(f'{c}: ' + ', '.join(a for _, a in v) for c, v in found.items())})")
+        df.at[idx, 'chimeric'] = bool(found)
+        return bool(found)
 
     def observed_for(idx):
         row = df.loc[idx]
         if not pd.isna(row['observed_coverage']):
             return row['observed_coverage']
-        uniprot_dir = os.path.join(locus_dir, str(row['uniprot_id']))
-        path = None
-        for ext in ('.pdb', '.cif'):
-            candidate = os.path.join(uniprot_dir, f"PDB_{row['structure_id']}{ext}")
-            if files.file_check(candidate):
-                path = candidate
-                break
+        path = entry_path(row)
         try:
             seq_len = int(float(row['sequence_length']))
         except (TypeError, ValueError):
@@ -2930,6 +3048,8 @@ def validate_reference_structure_for_locus(locus_tag, locus_dir, resolution_cuto
         for _, row in df.iterrows():
             res = pd.to_numeric(row.get('resolution'), errors='coerce')
             cov = row['observed_coverage'] if row['structure_type'] == 'PDB' else pd.to_numeric(row.get('coverage'), errors='coerce')
+            if row['structure_type'] == 'PDB' and row['chimeric'] is True:
+                cov = None  # never eligible
             structs.append({
                 'uniprot_id': row['uniprot_id'], 'structure_type': row['structure_type'],
                 'method': row.get('method'),
@@ -2940,23 +3060,40 @@ def validate_reference_structure_for_locus(locus_tag, locus_dir, resolution_cuto
         return None if idx is None else df.index[idx]
 
     def write():
-        df.to_csv(summary_path, sep='\t', index=False, quoting=csv.QUOTE_NONNUMERIC)
+        # Unchanged content is not rewritten: later steps (pocket overlap, the
+        # Foldseek pocket screen) detect changed loci by file modification time.
+        content = df.to_csv(sep='\t', index=False, quoting=csv.QUOTE_NONNUMERIC)
+        try:
+            with open(summary_path, newline='') as handle:
+                if handle.read() == content:
+                    return
+        except OSError:
+            pass
+        with open(summary_path, 'w', newline='') as handle:
+            handle.write(content)
 
     if old_ref is not None:
         old_id = (df.at[old_ref, 'uniprot_id'], df.at[old_ref, 'structure_id'])
         observed = observed_for(old_ref)
-        if observed is None or observed >= coverage_cutoff:
-            write()  # records observed_coverage
+        chimeric = chimeric_for(old_ref)
+        if not chimeric and (observed is None or observed >= coverage_cutoff):
+            write()  # records observed_coverage and chimeric
             return False
-        print(f"  {locus_tag}: reference PDB {old_id[1]} resolves {observed:.1f}% of the protein "
-              f"(< {coverage_cutoff}%), selecting the reference again.")
+        if chimeric:
+            print(f"  {locus_tag}: reference PDB {old_id[1]} is not the native protein, "
+                  f"selecting the reference again.")
+        else:
+            print(f"  {locus_tag}: reference PDB {old_id[1]} resolves {observed:.1f}% of the protein "
+                  f"(< {coverage_cutoff}%), selecting the reference again.")
     else:
         old_id = None
+        chimeric = False
         print(f'  {locus_tag}: no reference row in the summary, selecting the reference again.')
 
     # Observed coverage for every PDB row, so another fragment is not picked instead.
     for idx in df.index[df['structure_type'] == 'PDB']:
         observed_for(idx)
+        chimeric_for(idx)
 
     new_ref = select()
     if new_ref is None or df.at[new_ref, 'structure_type'] == 'AlphaFold':
@@ -2985,7 +3122,7 @@ def validate_reference_structure_for_locus(locus_tag, locus_dir, resolution_cuto
         df = read_summary()
         new_ref = select()
 
-    if new_ref is None and old_id is not None:
+    if new_ref is None and old_id is not None and not chimeric:
         # Nothing qualifies and no AlphaFold model exists: keep the previous PDB.
         match = df.index[(df['uniprot_id'] == old_id[0]) & (df['structure_id'] == old_id[1])].tolist()
         if match:
@@ -3008,7 +3145,8 @@ def validate_reference_structure_for_locus(locus_tag, locus_dir, resolution_cuto
     return True
 
 
-def validate_reference_structures(output_path, organism_name, resolution_cutoff=3.5, coverage_cutoff=40.0, strain_taxid=None):
+def validate_reference_structures(output_path, organism_name, resolution_cutoff=3.5, coverage_cutoff=40.0, strain_taxid=None,
+                                  pdb_references_only=False):
     """
     Run validate_reference_structure_for_locus for every locus.
 
@@ -3028,7 +3166,8 @@ def validate_reference_structures(output_path, organism_name, resolution_cutoff=
             continue
         try:
             if validate_reference_structure_for_locus(locus_tag, locus_dir, resolution_cutoff, coverage_cutoff,
-                                                      strain_accession=strain_map.get(locus_tag)):
+                                                      strain_accession=strain_map.get(locus_tag),
+                                                      pdb_references_only=pdb_references_only):
                 changed.append(locus_tag)
         except Exception as e:
             logging.exception(f'Error validating the reference structure of {locus_tag}: {e}')
@@ -3059,6 +3198,29 @@ def reference_chain_filename(struct_id, chain_ids):
     else:
         chains_suffix = '_'.join(chain_ids)
     return f"PDB_{struct_id}_{chains_suffix}_ref.pdb"
+
+def _pdb_rows_passing_cutoffs(summary_df, resolution_cutoff=3.5, coverage_cutoff=40.0):
+    """
+    Structure IDs of the PDB rows of a locus summary that pass the reference cutoffs.
+
+    Uses observed_coverage when the summary has it (validate_reference_structures),
+    else the UniProt coverage; chimeric rows never pass. The defaults are the pipeline
+    defaults: this is a consistency check for a summary without a reference row.
+    """
+    passing = []
+    for _, row in summary_df.iterrows():
+        if str(row.get('structure_type')) != 'PDB':
+            continue
+        if str(row.get('chimeric', '')).strip().lower() in ('true', '1', 'yes'):
+            continue
+        res = pd.to_numeric(row.get('resolution'), errors='coerce')
+        cov = pd.to_numeric(row.get('observed_coverage'), errors='coerce')
+        if pd.isna(cov):
+            cov = pd.to_numeric(row.get('coverage'), errors='coerce')
+        if not pd.isna(res) and not pd.isna(cov) and res <= resolution_cutoff and cov >= coverage_cutoff:
+            passing.append(str(row.get('structure_id')))
+    return passing
+
 
 def find_reference_structure_from_summary(locus_dir, colabfold=False):
     """
@@ -3091,9 +3253,17 @@ def find_reference_structure_from_summary(locus_dir, colabfold=False):
 
     ref_rows = summary_df[summary_df['is_reference'].astype(str).str.strip().str.lower().isin(['true', '1', 'yes'])]
     if ref_rows.empty:
-        return find_structures_for_locus(locus_dir, colabfold=colabfold, colabfold_all_models=False)
+        passing = _pdb_rows_passing_cutoffs(summary_df)
+        if passing:
+            logging.warning(f"{locus_tag}: {summary_table_path} marks no reference structure, but PDB "
+                            f"{', '.join(passing)} passes the default resolution/coverage cutoffs. The summary "
+                            f"may be incomplete; check it or rebuild the structure stage.")
+        return find_structures_for_locus(locus_dir, colabfold=colabfold, colabfold_all_models=False,
+                                         summary_without_reference=not passing)
     if len(ref_rows) > 1:
         print(f"  ERROR: {len(ref_rows)} reference rows in {summary_table_path}. Using the first one.")
+        logging.warning(f"{locus_tag}: {len(ref_rows)} structures are marked as reference in "
+                        f"{summary_table_path}; using the first one ({ref_rows.iloc[0]['structure_id']}).")
 
     row = ref_rows.iloc[0]
     struct_type = str(row['structure_type']).strip().lower()
@@ -3115,7 +3285,7 @@ def find_reference_structure_from_summary(locus_dir, colabfold=False):
 
     for path in candidates:
         if files.file_check(path) and os.path.getsize(path) > 0:
-            print(f"  Using reference from summary table: {path}")
+            logging.info(f"  Using reference from summary table: {path}")
             return [path]
 
     expected = candidates[0] if candidates else f"{struct_type} {struct_id}"
@@ -3123,7 +3293,7 @@ def find_reference_structure_from_summary(locus_dir, colabfold=False):
     logging.warning(f"Reference structure {expected} listed in {summary_table_path} was not found.")
     return None
 
-def find_structures_for_locus(locus_dir, colabfold=False, colabfold_all_models=False):
+def find_structures_for_locus(locus_dir, colabfold=False, colabfold_all_models=False, summary_without_reference=False):
     """
     Find ONLY the reference structure for a given locus_tag directory.
     
@@ -3143,6 +3313,9 @@ def find_structures_for_locus(locus_dir, colabfold=False, colabfold_all_models=F
     :param locus_dir: Path to the locus_tag directory.
     :param colabfold: Boolean indicating whether to consider ColabFold models as fallback.
     :param colabfold_all_models: Boolean (ignored here - CB handled separately in parallel track).
+    :param summary_without_reference: The locus summary exists but marks no reference, i.e. no
+        structure passed the cutoffs. Downloaded PDBs without a '*_ref.pdb' are then expected,
+        not an error.
     :return: List of paths to structures to use.
     """
 
@@ -3163,9 +3336,14 @@ def find_structures_for_locus(locus_dir, colabfold=False, colabfold_all_models=F
         return [ref_files[0]]
     elif len(ref_files) == 0:
         if len(pdb_files) == 0:
-            print(f"  No PDB files found in {locus_dir}. Checking for CIF files...")
+            logging.info(f"  No PDB files found in {locus_dir}. Checking for CIF files...")
+        elif summary_without_reference:
+            logging.info(f"  {os.path.basename(os.path.normpath(locus_dir))}: none of its {len(pdb_files)} PDB "
+                         f"structures passes the resolution/coverage cutoffs and there is no AlphaFold model, "
+                         f"so it has no reference structure. To model it, enable ColabFold in config.yml "
+                         f"(colabfold: enabled: True).")
         else:
-            print(f"  ERROR: Found {len(pdb_files)} PDB files in {locus_dir} but no '*_ref.pdb' file.")
+            logging.info(f"  ERROR: Found {len(pdb_files)} PDB files in {locus_dir} but no '*_ref.pdb' file.")
             logging.warning(f" Error with reference structures in {locus_dir}. Please ensure that one PDB structure is marked as reference.")
         cif_files = glob.glob(os.path.join(locus_dir, '**', 'PDB_*.cif'), recursive=True)
         cif_ref_files = glob.glob(os.path.join(locus_dir, '**', 'PDB*_ref.cif'), recursive=True)
@@ -3183,7 +3361,7 @@ def find_structures_for_locus(locus_dir, colabfold=False, colabfold_all_models=F
             print(f"  ERROR: Found {len(cif_files)} CIF files in {locus_dir} but no '*_ref.cif' file.")
             logging.warning(f" Error with reference structures in {locus_dir}. Please ensure that one CIF structure is marked as reference.")
         elif len(cif_ref_files) == 0 and len(cif_files) == 0:
-            print(f"  No CIF files found in {locus_dir}. Checking for AlphaFold models...")
+            logging.info(f"  No CIF files found in {locus_dir}. Checking for AlphaFold models...")
     
     # 2) Second priority: AlphaFold models (if no PDB ref exists)
     # Exclude folder pockets
@@ -3215,7 +3393,7 @@ def find_structures_for_locus(locus_dir, colabfold=False, colabfold_all_models=F
             return cb_pdbs
     
     # 4) No reference structure found
-    print(f"  Warning: No reference structure found in {locus_dir} (checked: *_ref.pdb, *_ref.cif, AF_*.pdb, CB_*.pdb)")
+    logging.info(f"  Warning: No reference structure found in {locus_dir} (checked: *_ref.pdb, *_ref.cif, AF_*.pdb, CB_*.pdb)")
     return None
 
 
@@ -3682,7 +3860,7 @@ def select_structures_for_pockets(locus_dir, full_mode=False, resolution_cutoff=
         if ref_structure:
             selected_structures_path.extend(ref_structure)
         else:
-            print(f"  Warning: No reference structure found in {locus_dir}.")
+            logging.info(f"  Warning: No reference structure found in {locus_dir}.")
     else:
         elegible_pdbs = False
         elegible_af = False
@@ -4172,7 +4350,7 @@ def fpocket_for_structure(pdb, output_path, pockets_dir, container_engine='docke
 
         print(f'FPocket prediction for {pdb} completed.')
     else:
-        print(f'Fpocket results for {pdb} already present.')
+        logging.info(f'Fpocket results for {pdb} already present.')
 
 
 
@@ -4203,11 +4381,11 @@ def pockets_finder_for_locus(locus_dir, container_engine='docker', full_mode=Fal
             pdb_files = find_reference_structure_from_summary(locus_dir, colabfold=colabfold)
             if pdb_files:
                 for pdb_file in pdb_files:
-                    print(f"Running Fpocket on default structure: {pdb_file}")
+                    logging.info(f"Running Fpocket on default structure: {pdb_file}")
                     pdb_parent_dir = os.path.dirname(pdb_file)
                     fpocket_for_structure(pdb_file, pdb_parent_dir, pockets_dir, container_engine=container_engine)
             else:
-                print(f"No default structures to process in {locus_dir}")
+                logging.info(f"No default structures to process in {locus_dir}")
             
             # TRACK 2: PARALLEL COLABFOLD (only when ColabFold is installed AND colabfold_all_models=True)
             if colabfold and colabfold_all_models:
@@ -4221,9 +4399,9 @@ def pockets_finder_for_locus(locus_dir, container_engine='docker', full_mode=Fal
             # FULL MODE: Process ALL PDB structures
             selected_structures_path = select_structures_for_pockets(locus_dir, full_mode=full_mode, resolution_cutoff=resolution_cutoff, coverage_cutoff=coverage_cutoff, colabfold=colabfold, colabfold_all_models=False)[0]
             if not selected_structures_path:
-                print(f"No structures to process in {locus_dir}")
+                logging.info(f"No structures to process in {locus_dir}")
             else:
-                print(f"Running Fpocket on {len(selected_structures_path)} structures in {locus_dir}")
+                logging.info(f"Running Fpocket on {len(selected_structures_path)} structures in {locus_dir}")
 
                 with ProcessPoolExecutor() as executor:
                     futures = []
@@ -4239,7 +4417,7 @@ def pockets_finder_for_locus(locus_dir, container_engine='docker', full_mode=Fal
                             )
                         )
 
-                    for future in tqdm(as_completed(futures), total=len(futures), desc="Fpocket progress"):
+                    for future in tqdm(as_completed(futures), total=len(futures), desc="Fpocket progress", leave=False):
                         try:
                             future.result()
                         except Exception as e:
@@ -4448,7 +4626,7 @@ def p2rank_for_structure(pdb, output_path, p2rank_dir, cpus, alphafold=False, co
         except Exception as e:
             logging.exception(f'Error running P2Rank for {pdb}: {e}')
     else:
-        print(f'P2Rank results directory for {pdb} already present.')
+        logging.info(f'P2Rank results directory for {pdb} already present.')
 
 
 def p2rank_finder_for_locus(locus_dir, cpus, container_engine='docker', full_mode=False, colabfold=False, colabfold_all_models=False, resolution_cutoff=3.5, coverage_cutoff=40.0):
@@ -4482,12 +4660,12 @@ def p2rank_finder_for_locus(locus_dir, cpus, container_engine='docker', full_mod
                     pdb_basename = os.path.basename(pdb_file)
                     is_alphafold = pdb_basename.startswith('AF_') or pdb_basename.startswith('CB_')
                     
-                    print(f"Running P2Rank on default structure: {pdb_file} (AlphaFold={is_alphafold})")
+                    logging.info(f"Running P2Rank on default structure: {pdb_file} (AlphaFold={is_alphafold})")
                     
                     pdb_parent_dir = os.path.dirname(pdb_file)
                     p2rank_for_structure(pdb_file, pdb_parent_dir, p2rank_dir, cpus, alphafold=is_alphafold, container_engine=container_engine)
             else:
-                print(f"No default structures to process in {locus_dir}")
+                logging.info(f"No default structures to process in {locus_dir}")
             
             # TRACK 2: PARALLEL COLABFOLD (only when ColabFold is installed AND colabfold_all_models=True)
             if colabfold and colabfold_all_models:
@@ -4501,11 +4679,11 @@ def p2rank_finder_for_locus(locus_dir, cpus, container_engine='docker', full_mod
             # FULL MODE: Process ALL PDB structures
             selected_structures_path = select_structures_for_pockets(locus_dir, full_mode=full_mode, resolution_cutoff=resolution_cutoff, coverage_cutoff=coverage_cutoff, colabfold=colabfold, colabfold_all_models=False)[0]
             if not selected_structures_path:
-                print(f"No structures to process in {locus_dir}")
+                logging.info(f"No structures to process in {locus_dir}")
             else:
-                print(f"Running P2Rank on {len(selected_structures_path)} structures in {locus_dir}")
+                logging.info(f"Running P2Rank on {len(selected_structures_path)} structures in {locus_dir}")
 
-                for pdb_file in tqdm(selected_structures_path, desc="P2Rank progress"):
+                for pdb_file in tqdm(selected_structures_path, desc="P2Rank progress", leave=False):
                     pdb_basename = os.path.basename(pdb_file)
                     is_alphafold = pdb_basename.startswith('AF_') or pdb_basename.startswith('CB_')
                     
@@ -5311,6 +5489,38 @@ def final_structure_table(output_path, organism_name, full_mode=False, colabfold
         print(f'Final structure summary table loaded from {final_table_file}')
         return final_df
     
+def _revalidate_references(output_path, organism_name, cpus, container_engine, colabfold,
+                           colabfold_all_models, resolution_cutoff, coverage_cutoff, strain_taxid):
+    """
+    Re-run validate_reference_structures on an existing run and pocket-scan the
+    loci whose reference changed.
+
+    The structure stage is skipped once its final table exists, so checks added
+    later (chimeric PDB references) would never reach existing runs. Validation
+    only reads the summaries and the entry headers; checks recorded in a summary
+    are not repeated. FPocket and P2Rank skip structures that already have results,
+    so only the new references are run.
+
+    :return: True if any reference changed.
+    """
+    changed = validate_reference_structures(output_path, organism_name, resolution_cutoff=resolution_cutoff,
+                                            coverage_cutoff=coverage_cutoff, strain_taxid=strain_taxid,
+                                            pdb_references_only=True)
+    if not changed:
+        return False
+    print(f'Reference re-selected for {len(changed)} genes ({", ".join(changed)}); running pockets for them.')
+    structure_dir = os.path.join(output_path, organism_name, 'structures')
+    for locus_tag in changed:
+        locus_dir = os.path.join(structure_dir, locus_tag)
+        pockets_finder_for_locus(locus_dir, container_engine=container_engine, colabfold=colabfold,
+                                 colabfold_all_models=colabfold_all_models,
+                                 resolution_cutoff=resolution_cutoff, coverage_cutoff=coverage_cutoff)
+        p2rank_finder_for_locus(locus_dir, cpus, container_engine=container_engine, colabfold=colabfold,
+                                colabfold_all_models=colabfold_all_models,
+                                resolution_cutoff=resolution_cutoff, coverage_cutoff=coverage_cutoff)
+    return True
+
+
 def _check_structure_pipeline_parameters(output_path, organism_name, structure_dir, final_table_path, parameters):
     """
     Refuse to reuse a structure summary built with different options.
@@ -5576,6 +5786,24 @@ def pipeline_structures(output_path, organism_name, specie_taxid, strain_taxid, 
         # Built before pocket pLDDT existed: the pocket runs are reused, only the
         # parsed pockets, the merged data and the table are rebuilt.
         print(f'{final_table_path} predates the pocket pLDDT filter; rebuilding it from the existing pocket results.')
+        merge_structure_data(output_path, organism_name, full_mode=full_mode, colabfold=colabfold, colabfold_all_models=colabfold_all_models)
+        final_df = final_structure_table(output_path, organism_name, full_mode=full_mode, colabfold=colabfold, colabfold_all_models=colabfold_all_models)
+        files.write_manifest(final_table_path, pipeline_parameters, extra={'genes': len(final_df)})
+        try:
+            generate_structure_report(output_path, organism_name)
+        except Exception as e:
+            logging.exception(f'Error generating report: {e}')
+
+    elif not full_mode and _revalidate_references(
+            output_path, organism_name, cpus, container_engine, colabfold, colabfold_all_models,
+            resolution_cutoff, coverage_cutoff, strain_taxid):
+        # A reference failed a check added after the table was built (e.g. a chimeric
+        # PDB): pockets were run for the new references only; rebuild the table.
+        # Both files are reused whenever they exist, so they must go first or the
+        # former references would stay in the table.
+        for stale in (os.path.join(structure_dir, f'{organism_name}_structure_data.json'), final_table_path):
+            if os.path.isfile(stale):
+                os.remove(stale)
         merge_structure_data(output_path, organism_name, full_mode=full_mode, colabfold=colabfold, colabfold_all_models=colabfold_all_models)
         final_df = final_structure_table(output_path, organism_name, full_mode=full_mode, colabfold=colabfold, colabfold_all_models=colabfold_all_models)
         files.write_manifest(final_table_path, pipeline_parameters, extra={'genes': len(final_df)})
