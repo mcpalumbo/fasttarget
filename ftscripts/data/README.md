@@ -24,3 +24,22 @@ The companion JSON records source fingerprints and threshold denominators.
 marked core, mapped to the current representative. Names from the paper
 are retained separately from MGnify taxonomy. In this catalogue, this panel
 matches the global mean >=70% subset of the prevalence table.
+
+## BioLiP artifacts
+
+`biolip_artifacts.tsv` is the BioLiP list of crystallization additives and
+frequent non-biological ligands (water, PEG, glycerol, detergents, buffers,
+solvents, lipids from the crystallization mix), one CCD code per line with
+its name. Downloaded on 2026-11-16 from https://zhanggroup.org/BioLiP/ligand_list.
+`ftscripts/pocket_overlap.py` excludes these AlphaFill ligands from the pocket
+comparison, together with a few additions and exceptions listed in that module.
+
+## NCBI COG 2024
+
+`cog-24.def.tab` (COG id, functional category letters, name, gene, pathway,
+PubMed, PDB) and `cog-24.fun.tab` (category letter, group, color, description),
+unmodified, downloaded on 2026-11-16 from
+https://ftp.ncbi.nlm.nih.gov/pub/COG/COG2024/data/. `ftscripts/eggnog.py` uses
+them to turn the COG ids written by eggNOG-mapper 3 / eggNOG 7 (`COG_category`
+column) into functional categories, and the letters of older versions into
+their descriptions.
