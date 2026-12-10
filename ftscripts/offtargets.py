@@ -1895,11 +1895,11 @@ def run_foldseek_human_structures (databases_path, output_path, organism_name, c
     error_count = 0
     skipped_count = 0
     
-    for locus_tag, struct_path in reference_dict.items():
+    for locus_tag, struct_path in tqdm(reference_dict.items(), total=len(reference_dict), desc='Foldseek human', unit='structure'):
         struct_name = os.path.basename(struct_path)
         struct_dir = os.path.dirname(struct_path)
         
-        print(f'\n[{locus_tag}] Processing {struct_name}')
+        logging.info(f'[{locus_tag}] Processing {struct_name}')
         
         # Search against unified human reference database (PDB + AlphaFold)
         try:
@@ -1910,18 +1910,16 @@ def run_foldseek_human_structures (databases_path, output_path, organism_name, c
             result_file = os.path.join(foldseek_results_path, f'{struct_basename}_output_foldseek', f'{struct_basename}_vs_DB_human_reference_foldseek_results.tsv')
             
             if os.path.exists(result_file) and os.path.getsize(result_file) > 0:
-                print(f'  ✓ Foldseek search completed')
+                logging.info(f'[{locus_tag}] Foldseek search completed')
                 success_count += 1
                 foldseek_results_mapping[locus_tag] = [result_file]
             else:
-                print(f'  ✗ Foldseek search failed: output file not found or empty')
-                logging.error(f'Foldseek output file missing or empty: {result_file}')
+                logging.error(f'[{locus_tag}] Foldseek search failed: output file missing or empty: {result_file}')
                 error_count += 1
                 foldseek_results_mapping[locus_tag] = []
 
         except Exception as e:
-            print(f'  ✗ Foldseek search failed')
-            logging.exception(f'Error running Foldseek search: {e}')
+            logging.exception(f'[{locus_tag}] Foldseek search failed: {e}')
             error_count += 1
             foldseek_results_mapping[locus_tag] = []
     
@@ -1971,12 +1969,12 @@ def run_foldseek_human_colabfold_structures(databases_path, output_path, organis
     error_count = 0
     skipped_count = 0
 
-    for locus_tag in all_locus_tags:
+    for locus_tag in tqdm(all_locus_tags, desc='Foldseek human (ColabFold)', unit='locus'):
         locus_dir = os.path.join(organism_structures_path, locus_tag)
         cb_structures = structures.find_colabfold_for_locus(locus_dir)
 
         if not cb_structures:
-            print(f'\n[{locus_tag}] No ColabFold structure found, skipping')
+            logging.info(f'[{locus_tag}] No ColabFold structure found, skipping')
             skipped_count += 1
             foldseek_results_mapping[locus_tag] = []
             continue
@@ -1985,7 +1983,7 @@ def run_foldseek_human_colabfold_structures(databases_path, output_path, organis
         struct_name = os.path.basename(struct_path)
         struct_dir = os.path.dirname(struct_path)
 
-        print(f'\n[{locus_tag}] Processing {struct_name}')
+        logging.info(f'[{locus_tag}] Processing {struct_name}')
 
         try:
             programs.run_foldseek_search(
@@ -2005,18 +2003,16 @@ def run_foldseek_human_colabfold_structures(databases_path, output_path, organis
             )
 
             if os.path.exists(result_file) and os.path.getsize(result_file) > 0:
-                print('  ✓ Foldseek search completed')
+                logging.info(f'[{locus_tag}] Foldseek search completed')
                 success_count += 1
                 foldseek_results_mapping[locus_tag] = [result_file]
             else:
-                print('  ✗ Foldseek search failed: output file not found or empty')
-                logging.error(f'Foldseek output file missing or empty: {result_file}')
+                logging.error(f'[{locus_tag}] Foldseek search failed: output file missing or empty: {result_file}')
                 error_count += 1
                 foldseek_results_mapping[locus_tag] = []
 
         except Exception as e:
-            print('  ✗ Foldseek search failed')
-            logging.exception(f'Error running Foldseek search with ColabFold structure: {e}')
+            logging.exception(f'[{locus_tag}] Foldseek search with ColabFold structure failed: {e}')
             error_count += 1
             foldseek_results_mapping[locus_tag] = []
 
