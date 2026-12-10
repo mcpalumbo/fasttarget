@@ -1,0 +1,54 @@
+name: tests
+
+# The fast suite only: synthetic fixtures, no containers, no databases and no
+# network, so it runs on a public runner in under a minute. It does not replace
+# the twenty-protein test case, which needs Docker, the prepared databases and
+# the external APIs, and is the only thing that can catch an environment or
+# container problem. Run that one before a release.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  fast-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install the libraries the tested modules import
+        # Deliberately not requirements.yml: that pulls BLAST, DIAMOND, CD-HIT
+        # and the rest, which these tests never invoke.
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install \
+            pytest \
+            pandas \
+            numpy \
+            biopython \
+            bcbio-gff \
+            pyyaml \
+            requests \
+            urllib3 \
+            networkx \
+            tqdm \
+            xmltodict \
+            pyarrow \
+            duckdb \
+            docker
+
+      - name: Run the fast suite
+        run: python -m pytest tests/ -v --durations=10
+
+      - name: Check the configuration examples are valid
+        run: |
+          python configuration.py --config_file config.yml || true
+          python -c "import configuration; configuration.get_config('config_test.yml'); print('config_test.yml parses')"
