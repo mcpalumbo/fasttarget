@@ -240,7 +240,8 @@ def test_changed_inputs_recompute(organism, monkeypatch, change):
     monkeypatch.setattr(pocket_overlap, "load_locus_pockets",
                         lambda *a, **k: calls.append(1) or original(*a, **k))
     run_pocket_overlap(organism, "ORG", **kwargs)
-    assert calls
+    # A deleted output is rebuilt from the per-locus cache, without recomputing.
+    assert bool(calls) == (change != "missing_output")
     assert (out / "alphafill_pocket_overlap.tsv").is_file()
 
 
@@ -316,3 +317,49 @@ def test_keep_artifacts_and_prosthetic_options(organism):
                        "alphafill_pocket_overlap.tsv", sep="\t").set_index("compound_code")
     assert rows.loc["GOL", "status"] == "compared"
     assert rows.loc["HEM", "status"] == "compared"
+
+
+def test_only_changed_loci_are_recomputed(organism, monkeypatch):
+    """A change in one locus's pocket files recomputes that locus only; the output
+    is the same as a full recomputation."""
+    import os
+    import shutil
+    base = organism / "ORG"
+    shutil.copytree(base / "structures" / "G1", base / "structures" / "G2")
+    (base / "genome" / "ORG.faa").write_text(f">G1\n{SEQ}\n>G2\n{SEQ}\n")
+    alpha = base / "ligands" / "alphafill"
+    (alpha / "models" / "G2").mkdir()
+    shutil.copy(alpha / "models" / "G1" / "P1_alphafill.cif", alpha / "models" / "G2" / "P1_alphafill.cif")
+    table = pd.read_csv(alpha / "alphafill_ligands_all.tsv", sep="\t", dtype=str, keep_default_na=False)
+    second = table.assign(gene="G2", cif_path="models/G2/P1_alphafill.cif")
+    pd.concat([table, second]).to_csv(alpha / "alphafill_ligands_all.tsv", sep="\t", index=False)
+
+    run_pocket_overlap(organism, "ORG")
+    out = alpha / "pocket_overlap"
+    full = (out / "alphafill_pocket_overlap.tsv").read_text()
+
+    atm = base / "structures" / "G2" / "pockets" / "PDB_1ABC_A_ref_fpocket" / "pockets" / "pocket1_atm.pdb"
+    st = atm.stat()
+    os.utime(atm, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+    loci = []
+    original = pocket_overlap.load_locus_pockets
+    monkeypatch.setattr(pocket_overlap, "load_locus_pockets",
+                        lambda locus_dir, *a, **k: loci.append(locus_dir.name) or original(locus_dir, *a, **k))
+    run_pocket_overlap(organism, "ORG")
+    assert loci == ["G2"]
+    assert (out / "alphafill_pocket_overlap.tsv").read_text() == full
+
+    # Nothing changed now: no locus is recomputed.
+    loci.clear()
+    run_pocket_overlap(organism, "ORG")
+    assert loci == []
+
+
+def test_option_change_recomputes_every_locus(organism, monkeypatch):
+    run_pocket_overlap(organism, "ORG")
+    loci = []
+    original = pocket_overlap.load_locus_pockets
+    monkeypatch.setattr(pocket_overlap, "load_locus_pockets",
+                        lambda locus_dir, *a, **k: loci.append(locus_dir.name) or original(locus_dir, *a, **k))
+    run_pocket_overlap(organism, "ORG", contact_cutoff=5.0)
+    assert loci == ["G1"]

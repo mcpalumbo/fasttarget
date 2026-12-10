@@ -40,6 +40,7 @@ import hashlib
 import json
 import logging
 import os
+import pickle
 import re
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from Bio import SeqIO
+from tqdm import tqdm
 from Bio.Align import PairwiseAligner, substitution_matrices
 from Bio.PDB import PDBParser
 from Bio.PDB.MMCIF2Dict import MMCIF2Dict
@@ -607,46 +609,84 @@ def _is_sorted_prefix(groups: dict[str, list[pd.DataFrame]], next_gene: str | No
     return next_gene is None or max(groups) < next_gene
 
 
-def _input_fingerprint(base: Path, root: Path, ligands_path: Path, faa: Path,
-                       params: dict[str, Any]) -> str:
-    """Digest of everything the overlap tables depend on.
+CACHE_FILE = "pocket_overlap_cache.pkl"
+CACHE_VERSION = 1
 
-    The comparison takes minutes, while its inputs rarely change between runs.
-    The ligand table, protein FASTA and this module's code are hashed (memoized
-    by files.sha256_file); the pocket/structure files of the loci with ligands
-    and the AlphaFill model CIFs are fingerprinted by size and mtime_ns, which
-    change whenever fpocket, P2Rank or AlphaFill rewrite them.
-    """
+
+def _global_fingerprint(faa: Path, params: dict[str, Any]) -> str:
+    """Digest of the inputs shared by every locus: options, this module's code,
+    the protein FASTA and the artifact list (hashes memoized by files.sha256_file).
+    A change here invalidates every locus."""
     from ftscripts import files
-    table = pd.read_csv(ligands_path, sep="\t", usecols=["gene", "cif_path"], dtype=str,
-                        keep_default_na=False)
-    digest = hashlib.sha256(json.dumps({
+    return hashlib.sha256(json.dumps({
         "params": params,
-        "code": files.sha256_file(__file__),
-        "ligands": files.sha256_file(ligands_path),
+        "code": files.code_fingerprint(__file__),
         "faa": files.sha256_file(faa),
         "artifacts": files.sha256_file(ARTIFACTS_FILE) if ARTIFACTS_FILE.is_file() else None,
-    }, sort_keys=True).encode())
+    }, sort_keys=True).encode()).hexdigest()
 
-    def add(path: Path, label: str) -> None:
+
+def _stat_tree(digest, directory: str, label: str) -> None:
+    """Add size and mtime_ns of a directory and every file below it to digest.
+
+    fpocket, P2Rank and the structures module rewrite these files whenever a
+    result changes, so a stat signature is enough (and reads no file content).
+    """
+    try:
+        entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
+    except FileNotFoundError:
+        digest.update(f"{label}\tmissing\n".encode())
+        return
+    except NotADirectoryError:
+        return
+    for entry in entries:
+        name = f"{label}/{entry.name}"
+        if entry.is_dir(follow_symlinks=False):
+            _stat_tree(digest, entry.path, name)
+        else:
+            try:
+                st = entry.stat()
+                digest.update(f"{name}\t{st.st_size}\t{st.st_mtime_ns}\n".encode())
+            except FileNotFoundError:
+                digest.update(f"{name}\tmissing\n".encode())
+
+
+def _gene_fingerprint(structures_dir: Path, root: Path, gene: str,
+                      gene_ligands: pd.DataFrame) -> str:
+    """Digest of one locus's inputs: its AlphaFill ligand rows, every file in its
+    structures folder (pocket results, best-pocket choices, structures) and the
+    AlphaFill model CIFs its ligands come from."""
+    digest = hashlib.sha256()
+    digest.update(gene_ligands[LIGAND_INPUT_COLUMNS].to_csv(sep="\t", index=False).encode())
+    _stat_tree(digest, str(structures_dir / gene), gene)
+    for cif in sorted(set(gene_ligands["cif_path"]) - {""}):
         try:
-            st = os.stat(path)
-            digest.update(f"{label}\t{st.st_size}\t{st.st_mtime_ns}\n".encode())
+            st = os.stat(root / cif)
+            digest.update(f"{cif}\t{st.st_size}\t{st.st_mtime_ns}\n".encode())
         except FileNotFoundError:
-            digest.update(f"{label}\tmissing\n".encode())
-
-    structures_dir = base / "structures"
-    for gene in sorted(set(table["gene"]) - {""}):
-        locus_dir = structures_dir / gene
-        add(locus_dir, gene)
-        for folder, dirs, names in os.walk(locus_dir):
-            dirs.sort()
-            for name in sorted(names):
-                path = Path(folder) / name
-                add(path, str(path.relative_to(structures_dir)))
-    for cif in sorted(set(table["cif_path"]) - {""}):
-        add(root / cif, cif)
+            digest.update(f"{cif}\tmissing\n".encode())
     return digest.hexdigest()
+
+
+def _load_gene_cache(out: Path, global_fingerprint: str) -> dict[str, dict[str, Any]]:
+    """Per-locus ligand rows of the previous run, if it used the same global inputs."""
+    try:
+        with open(out / CACHE_FILE, "rb") as handle:
+            cache = pickle.load(handle)
+    except (OSError, pickle.PickleError, EOFError, AttributeError, ValueError):
+        return {}
+    if (not isinstance(cache, dict) or cache.get("version") != CACHE_VERSION
+            or cache.get("global") != global_fingerprint or not isinstance(cache.get("genes"), dict)):
+        return {}
+    return cache["genes"]
+
+
+def _save_gene_cache(out: Path, global_fingerprint: str, genes: dict[str, dict[str, Any]]) -> None:
+    temporary = out / f".{CACHE_FILE}.tmp"
+    with open(temporary, "wb") as handle:
+        pickle.dump({"version": CACHE_VERSION, "global": global_fingerprint, "genes": genes},
+                    handle, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(temporary, out / CACHE_FILE)
 
 
 def _cached_summary(out: Path, fingerprint: str) -> pd.DataFrame | None:
@@ -689,77 +729,126 @@ def run_pocket_overlap(output_path: str | Path, organism_name: str,
               "exclude_artifacts": exclude_artifacts, "exclude_prosthetic": exclude_prosthetic}
     excluded_classes = {name for name, flag in (("ion", exclude_ions), ("artifact", exclude_artifacts),
                                                 ("prosthetic", exclude_prosthetic)) if flag}
-    fingerprint = _input_fingerprint(base, root, ligands_path, faa, params)
+    structures_dir = base / "structures"
+    print("Pocket overlap: checking which loci changed since the last run")
+    global_fingerprint = _global_fingerprint(faa, params)
+    # Fingerprint every locus first: when nothing changed, the previous tables are
+    # returned without rebuilding them; otherwise only changed loci are recomputed.
+    gene_inputs = []
+    for gene, gene_ligands in tqdm(_ligands_by_gene(ligands_path), desc="Pocket overlap: checking",
+                                   unit="locus", leave=False):
+        gene_inputs.append((gene, gene_ligands, _gene_fingerprint(structures_dir, root, gene, gene_ligands)))
+    fingerprint = hashlib.sha256("\n".join(
+        [global_fingerprint] + [f"{gene}\t{fp}" for gene, _, fp in gene_inputs]).encode()).hexdigest()
     cached = _cached_summary(out, fingerprint)
-    if cached is not None:
-        logging.info("Pocket overlap reused from %s: inputs and parameters unchanged", out)
+    if cached is not None and (out / CACHE_FILE).is_file():
+        print(f"Pocket overlap: {len(gene_inputs)} loci checked, none changed; previous results reused")
         return cached
+    previous = _load_gene_cache(out, global_fingerprint)
+    if not previous:
+        print("Pocket overlap: no reusable cache (first run, or options, code or FASTA changed)")
+    pending = [gene for gene, _, gene_fp in gene_inputs
+               if previous.get(gene, {}).get("fingerprint") != gene_fp]
+    print(f"Pocket overlap: recomputing {len(pending)} of {len(gene_inputs)} loci"
+          + (" (changed since the last run)" if previous else " (all)"))
+    logging.info("Pocket overlap: loci recomputed: %s", ", ".join(pending))
     locus_seqs = {record.id: str(record.seq).rstrip("*").upper()
                   for record in SeqIO.parse(str(faa), "fasta")}
     mapper = SequenceMapper()
-    structures_dir = base / "structures"
-    rows = []
-    for gene, gene_ligands in _ligands_by_gene(ligands_path):
-        locus_seq = locus_seqs.get(gene, "")
-        pockets = (load_locus_pockets(structures_dir / gene, locus_seq, mapper, min_mapping_identity)
-                   if locus_seq else {m: {"status": "no_locus_sequence", "pockets": []} for m in METHODS})
-        for cif_rel, group in gene_ligands.groupby("cif_path", sort=True):
-            model, model_map, identity, model_error = None, {}, None, ""
-            cif = root / cif_rel if cif_rel else None
-            if cif is None or not cif.is_file():
-                model_error = "no_model_cif"
-            elif not locus_seq:
-                model_error = "no_locus_sequence"
-            else:
-                try:
-                    model = read_alphafill_model(cif)
-                    index_map, identity = mapper.map(model["sequence"], locus_seq)
-                    model_map = {model["seq_ids"][index]: position
-                                 for index, position in index_map.items()}
-                    if identity < min_mapping_identity:
-                        model_error = "model_mapping_failed"
-                except Exception as error:
-                    logging.warning("Pocket overlap: cannot read %s: %s", cif, error)
-                    model_error = "model_read_error"
-            for _, ligand in group.iterrows():
-                row = {key: ligand.get(key, "") for key in (
-                    "gene", "uniprot", "selection_source", "ligand_instance_id",
-                    "compound_code", "asym_id", "confidence_category")}
-                row["model_mapping_identity"] = round(identity, 1) if identity is not None else None
-                for method in METHODS:
-                    row.update({column: None for column in _method_columns(method)})
-                    row[f"{method}_status"] = pockets[method]["status"]
-                placed = model["ligands"].get(ligand["asym_id"]) if model else None
-                if placed is not None:
-                    row["ligand_class"] = ligand_class(ligand["compound_code"] or placed["compound"],
-                                                       len(placed["xyz"]))
-                if model_error:
-                    row["status"] = model_error
-                elif placed is None:
-                    row["status"] = "ligand_not_in_model"
-                elif row["ligand_class"] in excluded_classes:
-                    row["status"] = f"excluded_{row['ligand_class']}"
-                else:
-                    contacts = {model_map[number] for number in
-                                contact_residues(model, placed["xyz"], contact_cutoff)
-                                if number in model_map}
-                    row["contact_residue_count"] = len(contacts)
-                    row["contact_residues"] = ";".join(map(str, sorted(contacts)))
-                    if not contacts:
-                        row["status"] = "no_contacts"
-                    else:
-                        # Overlap is still reported for few-contact ligands, but
-                        # 1-3 residues give meaningless percentages, so they are
-                        # kept out of the locus summary.
-                        row["status"] = ("compared" if len(contacts) >= min_contact_residues
-                                         else "few_contacts")
-                        for method in METHODS:
-                            row.update(compare(contacts, pockets[method], method))
-                rows.append(row)
+    rows: list[dict[str, Any]] = []
+    gene_cache: dict[str, dict[str, Any]] = {}
+    changed = set(pending)
+    for gene, gene_ligands, gene_fp in tqdm(gene_inputs, desc="Pocket overlap", unit="locus"):
+        entry = previous.get(gene)
+        if gene in changed:
+            entry = {"fingerprint": gene_fp,
+                     "rows": _gene_rows(gene, gene_ligands, locus_seqs.get(gene, ""), structures_dir, root,
+                                        mapper, contact_cutoff, min_mapping_identity,
+                                        min_contact_residues, excluded_classes)}
+        gene_cache[gene] = entry
+        rows.extend(entry["rows"])
     ligand_df = pd.DataFrame(rows, columns=LIGAND_COLUMNS)
     summary = summarize(ligand_df, min_overlap) if len(ligand_df) else pd.DataFrame(columns=SUMMARY_COLUMNS)
     out.mkdir(parents=True, exist_ok=True)
     (out / MANIFEST_FILE).unlink(missing_ok=True)
+    _save_gene_cache(out, global_fingerprint, gene_cache)
+    _write_outputs(out, ligand_df, summary, contact_cutoff, min_overlap, min_mapping_identity,
+                   min_contact_residues)
+    # Written last: interrupted output is never reused.
+    temporary = out / f".{MANIFEST_FILE}.tmp"
+    temporary.write_text(json.dumps({"fingerprint": fingerprint, "params": params}, indent=2) + "\n")
+    os.replace(temporary, out / MANIFEST_FILE)
+    print(f"Pocket overlap: {int((ligand_df['status'] == 'compared').sum())} ligands compared, "
+          f"results in {out}")
+    return summary
+
+
+def _gene_rows(gene: str, gene_ligands: pd.DataFrame, locus_seq: str, structures_dir: Path,
+               root: Path, mapper: SequenceMapper, contact_cutoff: float,
+               min_mapping_identity: float, min_contact_residues: int,
+               excluded_classes: set[str]) -> list[dict[str, Any]]:
+    """Per-ligand overlap rows of one locus."""
+    rows: list[dict[str, Any]] = []
+    pockets = (load_locus_pockets(structures_dir / gene, locus_seq, mapper, min_mapping_identity)
+               if locus_seq else {m: {"status": "no_locus_sequence", "pockets": []} for m in METHODS})
+    for cif_rel, group in gene_ligands.groupby("cif_path", sort=True):
+        model, model_map, identity, model_error = None, {}, None, ""
+        cif = root / cif_rel if cif_rel else None
+        if cif is None or not cif.is_file():
+            model_error = "no_model_cif"
+        elif not locus_seq:
+            model_error = "no_locus_sequence"
+        else:
+            try:
+                model = read_alphafill_model(cif)
+                index_map, identity = mapper.map(model["sequence"], locus_seq)
+                model_map = {model["seq_ids"][index]: position
+                             for index, position in index_map.items()}
+                if identity < min_mapping_identity:
+                    model_error = "model_mapping_failed"
+            except Exception as error:
+                logging.warning("Pocket overlap: cannot read %s: %s", cif, error)
+                model_error = "model_read_error"
+        for _, ligand in group.iterrows():
+            row = {key: ligand.get(key, "") for key in (
+                "gene", "uniprot", "selection_source", "ligand_instance_id",
+                "compound_code", "asym_id", "confidence_category")}
+            row["model_mapping_identity"] = round(identity, 1) if identity is not None else None
+            for method in METHODS:
+                row.update({column: None for column in _method_columns(method)})
+                row[f"{method}_status"] = pockets[method]["status"]
+            placed = model["ligands"].get(ligand["asym_id"]) if model else None
+            if placed is not None:
+                row["ligand_class"] = ligand_class(ligand["compound_code"] or placed["compound"],
+                                                   len(placed["xyz"]))
+            if model_error:
+                row["status"] = model_error
+            elif placed is None:
+                row["status"] = "ligand_not_in_model"
+            elif row["ligand_class"] in excluded_classes:
+                row["status"] = f"excluded_{row['ligand_class']}"
+            else:
+                contacts = {model_map[number] for number in
+                            contact_residues(model, placed["xyz"], contact_cutoff)
+                            if number in model_map}
+                row["contact_residue_count"] = len(contacts)
+                row["contact_residues"] = ";".join(map(str, sorted(contacts)))
+                if not contacts:
+                    row["status"] = "no_contacts"
+                else:
+                    # Overlap is still reported for few-contact ligands, but
+                    # 1-3 residues give meaningless percentages, so they are
+                    # kept out of the locus summary.
+                    row["status"] = ("compared" if len(contacts) >= min_contact_residues
+                                     else "few_contacts")
+                    for method in METHODS:
+                        row.update(compare(contacts, pockets[method], method))
+            rows.append(row)
+    return rows
+
+
+def _write_outputs(out: Path, ligand_df: pd.DataFrame, summary: pd.DataFrame, contact_cutoff: float,
+                   min_overlap: float, min_mapping_identity: float, min_contact_residues: int) -> None:
     ligand_df.to_csv(out / LIGAND_FILE, sep="\t", index=False)
     summary.to_csv(out / SUMMARY_FILE, sep="\t", index=False)
     (out / "README.txt").write_text(
@@ -789,13 +878,6 @@ def run_pocket_overlap(output_path: str | Path, organism_name: str,
         "(heme, Fe-S clusters, molybdopterin, cobalamin). Ligands with fewer than "
         f"{min_contact_residues} contact\nresidues get status few_contacts: overlap is "
         "reported but not summarized.\n", encoding="utf-8")
-    # Written last: interrupted output is never reused.
-    temporary = out / f".{MANIFEST_FILE}.tmp"
-    temporary.write_text(json.dumps({"fingerprint": fingerprint, "params": params}, indent=2) + "\n")
-    os.replace(temporary, out / MANIFEST_FILE)
-    logging.info("Pocket overlap: %s ligands compared, results in %s",
-                 int((ligand_df["status"] == "compared").sum()), out)
-    return summary
 
 
 def main(argv: list[str] | None = None) -> None:
