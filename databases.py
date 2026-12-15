@@ -31,7 +31,6 @@ import tqdm
 import requests
 import multiprocessing
 import urllib.request
-from bs4 import BeautifulSoup
 import re
 import glob
 import json

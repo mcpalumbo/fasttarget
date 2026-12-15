@@ -5,7 +5,6 @@ import os
 import sys
 import multiprocessing
 from ftscripts import files
-import SNDG
 import json
 import sys
 import glob
