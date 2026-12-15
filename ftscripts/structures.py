@@ -3971,14 +3971,14 @@ def select_structures_for_pockets(locus_dir, full_mode=False, resolution_cutoff=
 
 
 ##  ------------------- Pocket pLDDT ------------------- ##
-# Predicted models (AlphaFold DB, ColabFold, AlphaFold3) store the per-residue
+# Predicted models (AlphaFold DB, ColabFold) store the per-residue
 # pLDDT in the B-factor column. A model with a good average pLDDT can still have
 # its top pocket between disordered loops, whose coordinates are arbitrary: the
 # pocket is then an artefact of the model. Each pocket therefore gets the mean
 # pLDDT of its lining residues and the fraction of them below 50 (disordered).
 # Experimental structures get None: their B-factor is atomic mobility, not
 # confidence, and is not comparable.
-PREDICTED_MODEL_PREFIXES = ('AF_', 'CB_', 'AF3_')
+PREDICTED_MODEL_PREFIXES = ('AF_', 'CB_')
 POCKET_PLDDT_KEYS = ('mean_plddt', 'frac_plddt_lt50')
 PLDDT_DISORDER_CUTOFF = 50.0
 # The best pocket of a predicted model must have a mean pLDDT of at least this;
@@ -3992,8 +3992,8 @@ def is_predicted_model(structure_name):
     Whether a structure file or pocket folder name belongs to a predicted model.
 
     :param structure_name: File name, path or pocket folder name (AF_<uniprot>,
-        CB_<locus>..., AF3_<locus>, PDB_<code>_<chain>_ref...).
-    :return: True for AlphaFold, ColabFold and AlphaFold3 models.
+        CB_<locus>..., PDB_<code>_<chain>_ref...).
+    :return: True for AlphaFold and ColabFold models.
     """
     return os.path.basename(str(structure_name)).startswith(PREDICTED_MODEL_PREFIXES)
 
@@ -4006,7 +4006,7 @@ def residue_plddt_map(structure_file):
     """
     Per-residue pLDDT of a predicted model, read from the B-factor column.
 
-    The CA atom is used (AlphaFold3 gives every atom its own value); residues
+    The CA atom is used, as some formats give every atom its own value; residues
     without CA take their first atom. Values on a 0-1 scale are converted to 0-100.
 
     :param structure_file: Path of a PDB file.
@@ -4098,7 +4098,7 @@ def pocket_input_structure(pocket_folder, suffix):
 
     Pocket folders live in <locus>/pockets/<name>_fpocket|_p2rank and the input is
     <name>.pdb elsewhere in the locus folder (<locus>/<uniprot>/AF_<uniprot>.pdb,
-    <locus>/CB_<locus>....pdb, <locus>/AF_model/AF3_<locus>.pdb).
+    <locus>/CB_<locus>....pdb).
 
     :param pocket_folder: Path of the pocket folder.
     :param suffix: '_fpocket' or '_p2rank'.

@@ -1229,8 +1229,8 @@ def pangenome_output(output_path, organism_name, core_threshold=0.99, tool='roar
     # appears in the GFF given to Roary even though it cannot be in the protein
     # reference list. Such a locus has no protein, so it can be neither a target
     # nor a row of the results table: it is dropped, not treated as an error.
-    # P. aeruginosa PA14 has exactly one, PA14_29405, and refusing it stopped the
-    # whole conservation module.
+    # Treating it as an error stopped the whole conservation module on a real genome
+    # with a single such CDS.
     untranslated = sorted(set(core_locus_tag) - reference_loci)
     if untranslated:
         logging.warning(

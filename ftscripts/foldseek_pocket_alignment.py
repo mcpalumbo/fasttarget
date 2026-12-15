@@ -59,7 +59,7 @@ CHEMICAL_GROUPS = {
     "small": set("AGST"),
 }
 BLOSUM62 = substitution_matrices.load("BLOSUM62")
-PREDICTED_PREFIXES = ("AF_", "AF3_", "CB_")
+PREDICTED_PREFIXES = ("AF_", "CB_")
 SCREEN_VERSION = 9
 POCKET_ID = re.compile(r"([A-Za-z0-9])_(-?\d+)([A-Za-z]?)$")
 FIELDS = [
@@ -393,8 +393,7 @@ def query_index(structures_dir: Path):
             if not subdir.is_dir() or subdir.name == "pockets":
                 continue
             for pdb in list(subdir.glob("*.pdb")) + list(subdir.glob("*.cif")):
-                pocket_root = subdir / "pockets" if subdir.name == "AF_model" else gene_dir / "pockets"
-                result[pdb.stem].append((gene_dir.name, pdb, pocket_root))
+                result[pdb.stem].append((gene_dir.name, pdb, gene_dir / "pockets"))
     return result
 
 
@@ -545,22 +544,27 @@ def current_references(organism: Path) -> set[str] | None:
 
 
 def _select_files(args, org: Path):
-    """Foldseek result TSVs to screen (stale former references left out) and the
-    number skipped."""
+    """Foldseek result TSVs to screen and the number skipped.
+
+    Without --query, only the structures that are references now are screened. A
+    named query is screened as asked, whatever the references say.
+    """
     files = sorted((org / "offtarget" / "foldseek_results").glob("*_output_foldseek/*results.tsv"))
     references = current_references(org)
-    skipped = 0
-    if references is not None:
-        # Manual AlphaFold3 models (AF_model/AF3_<locus>.pdb) are never pipeline references
-        kept = [p for p in files if (name := p.parent.name.removesuffix("_output_foldseek")) in references
-                or name.startswith("AF3_")]
-        skipped = len(files) - len(kept)
-        files = kept
     if args.query:
         files = [p for p in files if p.parent.name == f"{args.query}_output_foldseek"]
         if not files:
             raise FileNotFoundError(f"Foldseek TSV not found for query {args.query}")
-    elif not files:
+        return files, 0, references
+    skipped = 0
+    if references is not None:
+        # A structure the pipeline chose and later replaced leaves its Foldseek folder
+        # behind, and its pockets belong to a structure that is no longer in use.
+        kept = [p for p in files
+                if p.parent.name.removesuffix("_output_foldseek") in references]
+        skipped = len(files) - len(kept)
+        files = kept
+    if not files:
         raise FileNotFoundError(f"No Foldseek TSVs found under {org / 'offtarget' / 'foldseek_results'}")
     return files, skipped, references
 

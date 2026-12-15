@@ -164,8 +164,7 @@ def test_query_index_finds_any_locus_prefix_and_skips_uniprot_files(tmp_path):
     gene = structures / "MPN_0010"
     (gene / "P12345").mkdir(parents=True)
     (gene / "P12345" / "PDB_1ABC.pdb").write_text("")
-    (gene / "AF_model").mkdir()
-    (gene / "AF_model" / "AF_P12345.pdb").write_text("")
+    (gene / "P12345" / "AF_P12345.pdb").write_text("")
     # Pocket PDBs and the UniProt tables are not query structures
     (gene / "pockets").mkdir()
     (gene / "pockets" / "pocket1.pdb").write_text("")
@@ -176,6 +175,28 @@ def test_query_index_finds_any_locus_prefix_and_skips_uniprot_files(tmp_path):
     index = fpa.query_index(structures)
     assert sorted(index) == ["AF_P12345", "PDB_1ABC"]
     assert index["PDB_1ABC"] == [("MPN_0010", gene / "P12345" / "PDB_1ABC.pdb", gene / "pockets")]
-    # Pockets of an AlphaFold model live under the model's own folder
-    assert index["AF_P12345"][0][2] == gene / "AF_model" / "pockets"
+    assert index["AF_P12345"] == [("MPN_0010", gene / "P12345" / "AF_P12345.pdb", gene / "pockets")]
     assert fpa.query_index(tmp_path / "absent") == {}
+
+
+def test_named_query_is_screened_even_when_it_is_not_a_reference(tmp_path, monkeypatch):
+    """Without --query only current references are screened, so a replaced structure is
+    left out; a named query is screened as asked."""
+    import argparse
+    from ftscripts import foldseek_pocket_alignment as fpa
+
+    organism = tmp_path / "ORG"
+    for query in ("AF_Q1", "PDB_2DEF_A_ref"):
+        folder = organism / "offtarget" / "foldseek_results" / f"{query}_output_foldseek"
+        folder.mkdir(parents=True)
+        (folder / f"{query}_vs_DB_results.tsv").write_text("")
+    monkeypatch.setattr(fpa, "current_references", lambda org: {"AF_Q1"})
+
+    files, skipped, _ = fpa._select_files(argparse.Namespace(query=None), organism)
+    assert [f.parent.name for f in files] == ["AF_Q1_output_foldseek"]
+    assert skipped == 1
+
+    files, skipped, _ = fpa._select_files(
+        argparse.Namespace(query="PDB_2DEF_A_ref"), organism)
+    assert [f.parent.name for f in files] == ["PDB_2DEF_A_ref_output_foldseek"]
+    assert skipped == 0
