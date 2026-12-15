@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Screen PA14 pockets against the residue-level Foldseek human alignments.
+"""Screen the organism's pockets against the residue-level Foldseek human alignments.
 
 One row is written for every pocket intersecting a significant Foldseek hit.
 This tests structural correspondence, not the presence of a human binding pocket
@@ -7,8 +7,8 @@ or binding of a particular compound. Run after the Foldseek TSVs have finished.
 
 Usage:
     python -m ftscripts.foldseek_pocket_alignment \
-      organism/PaPA14 databases/human_structures \
-      organism/PaPA14/offtarget/pocket_human_alignment.tsv
+      organism/<organism_name> databases/human_structures \
+      organism/<organism_name>/offtarget/pocket_human_alignment.tsv
 """
 
 from __future__ import annotations
@@ -377,10 +377,17 @@ def load_pockets(pocket_root: Path, query: str):
 
 
 def query_index(structures_dir: Path):
-    """Index only primary query PDBs, never the numerous pocket PDB files."""
+    """Index only primary query PDBs, never the numerous pocket PDB files.
+
+    Every directory under structures/ is a locus, whatever the organism's locus tag
+    prefix, except uniprot_files, which holds the per-organism UniProt tables.
+    A missing structures/ gives an empty index, as the earlier glob did.
+    """
     result = defaultdict(list)
-    for gene_dir in structures_dir.glob("PA14_*"):
-        if not gene_dir.is_dir():
+    if not structures_dir.is_dir():
+        return result
+    for gene_dir in sorted(structures_dir.iterdir()):
+        if not gene_dir.is_dir() or gene_dir.name == "uniprot_files":
             continue
         for subdir in gene_dir.iterdir():
             if not subdir.is_dir() or subdir.name == "pockets":

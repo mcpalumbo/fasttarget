@@ -153,3 +153,29 @@ def test_screen_rescreens_everything_when_shared_inputs_change(tmp_path, monkeyp
     screened.clear()
     fpa.screen_to_tsv(organism, human, output)
     assert screened == ["AF_Q1", "AF_Q2"]
+
+
+def test_query_index_finds_any_locus_prefix_and_skips_uniprot_files(tmp_path):
+    """The index used to glob PA14_*, so every other organism got an empty index and
+    the screen reported query_structure_missing for all of its queries."""
+    from ftscripts import foldseek_pocket_alignment as fpa
+
+    structures = tmp_path / "structures"
+    gene = structures / "MPN_0010"
+    (gene / "P12345").mkdir(parents=True)
+    (gene / "P12345" / "PDB_1ABC.pdb").write_text("")
+    (gene / "AF_model").mkdir()
+    (gene / "AF_model" / "AF_P12345.pdb").write_text("")
+    # Pocket PDBs and the UniProt tables are not query structures
+    (gene / "pockets").mkdir()
+    (gene / "pockets" / "pocket1.pdb").write_text("")
+    (structures / "uniprot_files" / "sub").mkdir(parents=True)
+    (structures / "uniprot_files" / "sub" / "PDB_9XYZ.pdb").write_text("")
+    (structures / "ORG_final_structure_summary.tsv").write_text("")
+
+    index = fpa.query_index(structures)
+    assert sorted(index) == ["AF_P12345", "PDB_1ABC"]
+    assert index["PDB_1ABC"] == [("MPN_0010", gene / "P12345" / "PDB_1ABC.pdb", gene / "pockets")]
+    # Pockets of an AlphaFold model live under the model's own folder
+    assert index["AF_P12345"][0][2] == gene / "AF_model" / "pockets"
+    assert fpa.query_index(tmp_path / "absent") == {}
