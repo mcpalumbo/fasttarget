@@ -48,7 +48,8 @@ jobs:
       - name: Run the fast suite
         run: python -m pytest tests/ -v --durations=10
 
-      - name: Check the configuration examples are valid
-        run: |
-          python configuration.py --config_file config.yml || true
-          python -c "import configuration; configuration.get_config('config_test.yml'); print('config_test.yml parses')"
+      # config.yml is the template, with placeholder paths, so validating it can only
+      # fail and says nothing about the validator. What the validator accepts and
+      # rejects is covered by tests/test_configuration.py.
+      - name: Check the shipped test configuration is valid
+        run: python -c "import configuration; configuration.get_config('config_test.yml'); print('config_test.yml parses')"
