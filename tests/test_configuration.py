@@ -230,6 +230,42 @@ def test_core_thresholds_out_of_range_are_rejected(tmp_path, field, value):
     assert field in str(error.value)
 
 
+def _core(**overrides):
+    core = {'enabled': True, 'roary': True, 'corecruncher': False,
+            'min_identity': 95, 'min_core_freq': 99}
+    core.update(overrides)
+    return core
+
+
+@pytest.mark.parametrize('value', ['absent.txt', 42])
+def test_a_named_accession_file_that_cannot_be_read_is_rejected(tmp_path, value):
+    """The accession file names the genomes the core genome is computed from. The
+    run used to warn and download by tax_id instead, which answers a different
+    question with the same column."""
+    with pytest.raises(ValueError) as error:
+        configuration.validate_config(_minimal(tmp_path, core=_core(accession_file=value)))
+    assert 'accession_file' in str(error.value)
+
+
+def test_a_directory_is_not_an_accession_file(tmp_path):
+    with pytest.raises(ValueError) as error:
+        configuration.validate_config(_minimal(tmp_path, core=_core(accession_file=str(tmp_path))))
+    assert 'accession_file' in str(error.value)
+
+
+@pytest.mark.parametrize('value', [None, 'null', ''])
+def test_no_accession_file_means_download_by_taxid(tmp_path, value):
+    """Every way of leaving it out is valid: the genomes then come from the tax_id."""
+    configuration.validate_config(_minimal(tmp_path, core=_core(accession_file=value)))
+
+
+def test_an_accession_file_that_exists_is_accepted(tmp_path):
+    path = tmp_path / 'accessions.txt'
+    path.write_text('GCF_000001.1\n')
+
+    configuration.validate_config(_minimal(tmp_path, core=_core(accession_file=str(path))))
+
+
 @pytest.mark.parametrize('field', ['deg_identity_filter', 'deg_coverage_filter'])
 def test_deg_thresholds_out_of_range_are_rejected(tmp_path, field):
     deg = {'enabled': True, 'deg_identity_filter': 40, 'deg_coverage_filter': 70}
