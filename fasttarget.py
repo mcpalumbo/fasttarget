@@ -867,7 +867,9 @@ def _readable_compound_codes(df):
     it). Only whole ';'-separated tokens are changed.
     """
     for column in df.columns:
-        if column.startswith('alphafill_') and column.endswith('_compounds') and df[column].dtype == object:
+        # No dtype guard: pandas 3 gives string columns a str dtype rather than object,
+        # and the check below already skips anything that is not a string.
+        if column.startswith('alphafill_') and column.endswith('_compounds'):
             df[column] = df[column].map(
                 lambda value: ';'.join('Na' if token == 'NA' else token for token in value.split(';'))
                 if isinstance(value, str) else value)
