@@ -436,18 +436,26 @@ def conservation_module(config, databases_path, output_path, cpus):
             
             logging.info('Starting core analysis')
 
-            # Read accession list if provided
+            # Read accession list if provided. A named file that cannot be read, or
+            # that holds no accession, stops the core analysis: downloading by tax_id
+            # instead would compute the core genome from a different set of genomes
+            # and turn host filtering back on, with only a line in the log to say so.
             accession_list = None
-            if config.core.get('accession_file'):
-                accession_file = config.core['accession_file']
-                if accession_file and accession_file != 'null' and os.path.exists(accession_file):
-                    print(f'Reading accession list from: {accession_file}')
-                    with open(accession_file, 'r') as f:
-                        accession_list = [line.strip() for line in f if line.strip() and not line.startswith('#')]
-                    print(f'Found {len(accession_list)} accessions to download')
-                    logging.info(f'Using accession list with {len(accession_list)} genomes')
-                else:
-                    logging.warning(f'Accession file not found or invalid: {accession_file}')
+            accession_file = config.core.get('accession_file')
+            if accession_file is not None and str(accession_file).strip() not in ('', 'null'):
+                if not os.path.isfile(accession_file):
+                    raise FileNotFoundError(
+                        f'core.accession_file not found: {accession_file}. Remove the option '
+                        f'to download genomes by tax_id instead.')
+                print(f'Reading accession list from: {accession_file}')
+                with open(accession_file, 'r') as f:
+                    accession_list = [line.strip() for line in f if line.strip() and not line.startswith('#')]
+                if not accession_list:
+                    raise ValueError(
+                        f'core.accession_file has no accessions: {accession_file}. Remove the '
+                        f'option to download genomes by tax_id instead.')
+                print(f'Found {len(accession_list)} accessions to download')
+                logging.info(f'Using accession list with {len(accession_list)} genomes')
 
             # Download complete NCBI genomes from organism tax id or accession list
             if accession_list:

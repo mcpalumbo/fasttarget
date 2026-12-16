@@ -269,8 +269,11 @@ core:
     enabled: false
     min_genomes: 300  # Set 0 to exercise dRep on a small dataset.
   # accession_file: (Optional) Path to a text file with one NCBI assembly accession per line.
-  # If provided, only these specific genomes will be downloaded instead of all genomes from tax_id.
+  # If provided, only these specific genomes will be downloaded instead of all genomes from tax_id,
+  # and the human-host filter is not applied, because the list already says which genomes to use.
   # Leave empty, set to null, or comment out to download all genomes from tax_id.
+  # A path that is given but cannot be read, or that holds no accession, stops the run: the core
+  # genome would otherwise be computed from a different set of genomes than the one asked for.
   # Example file format (one accession per line):
   #   GCF_000006945.2
   #   GCF_000027345.1

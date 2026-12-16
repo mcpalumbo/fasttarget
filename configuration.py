@@ -415,6 +415,17 @@ def validate_config(config):
                     errors.append(f"core.min_core_freq must be between 0 and 100 (got {freq})")
             except (ValueError, TypeError):
                 errors.append(f"core.min_core_freq must be a number (got {core['min_core_freq']})")
+
+        # The accession file names the genomes the core genome is computed from. A
+        # path that is not there is checked here, before the run downloads anything:
+        # the core analysis would otherwise fall back to downloading by tax_id,
+        # which builds the core genome from a different set of genomes. Absent or
+        # null means no list was given, which is valid.
+        accession_file = core.get('accession_file')
+        if accession_file is not None and str(accession_file).strip() not in ('', 'null'):
+            problem = validate_file_path(accession_file, 'core.accession_file')
+            if problem:
+                errors.append(problem)
     
     # Validate offtarget section
     if 'offtarget' in config and config['offtarget'].get('enabled'):
