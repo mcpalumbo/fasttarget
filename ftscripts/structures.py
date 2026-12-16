@@ -5466,14 +5466,19 @@ def final_structure_table(output_path, organism_name, full_mode=False, colabfold
             rows.append(row)
 
         final_df = pd.DataFrame(rows)
-        # Ensure structure column is stored as string to prevent scientific notation issues
+        # Structure ids are kept as text so a PDB code like 3E59 is not read back as
+        # a number. Only the ids: astype on the whole column turned a gene with no
+        # structure into the literal string 'None', and this table is merged into the
+        # results, where 'None' reads as a structure rather than as a gene without one.
         if 'structure' in final_df.columns:
-            final_df['structure'] = final_df['structure'].astype(str)
+            final_df['structure'] = final_df['structure'].map(
+                lambda value: None if value is None or pd.isna(value) else str(value))
         final_df.to_csv(final_table_file, sep='\t', index=False)
         print(f'\nFinal structure summary table saved to {final_table_file}')
         print(f'  Total genes: {len(final_df)}')
-        # astype(str) above turns missing structures into 'None'/'nan', and genes
-        # without pockets carry 'No_pockets', so notna() alone counts every gene.
+        # Genes without pockets carry 'No_pockets', and tables written by an earlier
+        # version hold 'None'/'nan' for a missing structure, so notna() alone counts
+        # every gene.
         def _present(column):
             values = final_df[column].astype(str).str.strip()
             return int((final_df[column].notna() & ~values.isin(['', 'None', 'nan', 'NaN', 'No_pockets'])).sum())
@@ -5896,6 +5901,48 @@ def get_all_reference_structures(output_path, organism_name, path_mode=True):
     return reference_structures
 
 
+def structure_kinds(structure):
+    """
+    Structure types behind a 'structure' cell of the final summary table.
+
+    The cell carries the reference structure's id, or in full mode the ids of every
+    structure of the locus. The table does not repeat the structure_type column, so
+    the type is read from the id itself: a ColabFold model is CB_<locus_tag>, a PDB
+    entry is a four-character code beginning with a digit, and anything else is the
+    UniProt accession of a model.
+
+    :param structure: Value of the structure column.
+    :return: Set of 'PDB', 'AlphaFold' and 'ColabFold'; empty when there is no structure.
+    """
+    kinds = set()
+    for token in str(structure).strip('{}').split(','):
+        token = token.strip().strip('\'"')
+        if not token or token.lower() in ('nan', 'none'):
+            continue
+        if token.startswith('CB_'):
+            kinds.add('ColabFold')
+        elif len(token) == 4 and token[0].isdigit() and token.isalnum():
+            kinds.add('PDB')
+        else:
+            kinds.add('AlphaFold')
+    return kinds
+
+
+def reported_pocket(value):
+    """
+    Whether a pocket column names a pocket.
+
+    'No_pockets' is a search that ran and found nothing, so it is not a pocket;
+    counting it as one made the report disagree with the run summary, which
+    excludes it.
+
+    :param value: Value of a pocket column.
+    :return: True when the value names a pocket.
+    """
+    text = str(value).strip()
+    return bool(text) and text.lower() not in ('nan', 'none', 'no_pockets')
+
+
 def generate_structure_report(output_path, organism_name):
     """
     Generate a comprehensive structure analysis report.
@@ -5936,23 +5983,20 @@ def generate_structure_report(output_path, organism_name):
     proteins_with_structures = set()
     
     for idx, row in df.iterrows():
-        structure = str(row.get('structure', '')).strip()
-        
-        if not structure or structure.lower() in ['nan', 'none', '']:
+        kinds = structure_kinds(row.get('structure', ''))
+
+        if not kinds:
             continue
-            
+
         proteins_with_structures.add(idx)
-        
-        # Check for PDB (starts with 'PDB_')
-        if 'PDB_' in structure:
+
+        if 'PDB' in kinds:
             proteins_with_pdb += 1
-        
-        # Check for AlphaFold (starts with 'AF_')
-        if 'AF_' in structure:
+
+        if 'AlphaFold' in kinds:
             proteins_with_alphafold += 1
-        
-        # Check for ColabFold (starts with 'CB_')
-        if 'CB_' in structure:
+
+        if 'ColabFold' in kinds:
             proteins_with_colabfold += 1
     
     proteins_without_structures = total_proteins - len(proteins_with_structures)
@@ -5974,36 +6018,25 @@ def generate_structure_report(output_path, organism_name):
         has_p2rank = False
         
         # Check standard pocket columns
-        if fpocket_col in df.columns:
-            fpocket = str(row.get(fpocket_col, '')).strip()
-            if fpocket and fpocket.lower() not in ['nan', 'none', '']:
-                has_fpocket = True
+        if fpocket_col in df.columns and reported_pocket(row.get(fpocket_col, '')):
+            has_fpocket = True
+            proteins_with_fpocket += 1
+
+        if p2rank_col in df.columns and reported_pocket(row.get(p2rank_col, '')):
+            has_p2rank = True
+            proteins_with_p2rank += 1
+
+        # Check ColabFold pocket columns. A gene counts once per method, whichever
+        # track found the pocket.
+        if colabfold_fpocket_col in df.columns and reported_pocket(row.get(colabfold_fpocket_col, '')):
+            if not has_fpocket:
                 proteins_with_fpocket += 1
-        
-        if p2rank_col in df.columns:
-            p2rank = str(row.get(p2rank_col, '')).strip()
-            if p2rank and p2rank.lower() not in ['nan', 'none', '']:
-                has_p2rank = True
+            has_fpocket = True
+
+        if colabfold_p2rank_col in df.columns and reported_pocket(row.get(colabfold_p2rank_col, '')):
+            if not has_p2rank:
                 proteins_with_p2rank += 1
-        
-        # Check ColabFold pocket columns
-        if colabfold_fpocket_col in df.columns:
-            cf_fpocket = str(row.get(colabfold_fpocket_col, '')).strip()
-            if cf_fpocket and cf_fpocket.lower() not in ['nan', 'none', '']:
-                has_fpocket = True
-                if not (fpocket_col in df.columns and 
-                       str(row.get(fpocket_col, '')).strip() and 
-                       str(row.get(fpocket_col, '')).strip().lower() not in ['nan', 'none', '']):
-                    proteins_with_fpocket += 1
-        
-        if colabfold_p2rank_col in df.columns:
-            cf_p2rank = str(row.get(colabfold_p2rank_col, '')).strip()
-            if cf_p2rank and cf_p2rank.lower() not in ['nan', 'none', '']:
-                has_p2rank = True
-                if not (p2rank_col in df.columns and 
-                       str(row.get(p2rank_col, '')).strip() and 
-                       str(row.get(p2rank_col, '')).strip().lower() not in ['nan', 'none', '']):
-                    proteins_with_p2rank += 1
+            has_p2rank = True
         
         if has_fpocket or has_p2rank:
             proteins_with_pockets += 1
