@@ -247,11 +247,11 @@ def test_changed_inputs_recompute(organism, monkeypatch, change):
 
 def test_best_pocket_follows_structures_module(tmp_path):
     """pocket_overlap's best is the pocket the structures module chose (pLDDT filter)."""
-    pockets_dir = tmp_path / "PA14_00001" / "pockets"
+    pockets_dir = tmp_path / "SYN_0001" / "pockets"
     pockets_dir.mkdir(parents=True)
-    (pockets_dir / "best_DS_fpocket_PA14_00001.json").write_text(
+    (pockets_dir / "best_DS_fpocket_SYN_0001.json").write_text(
         json.dumps({"Q1": {"maxDS": 0.4, "pocket": "Pocket 2", "plddt_filter": "passed"}}))
-    (pockets_dir / "best_prob_p2rank_PA14_00001.json").write_text(
+    (pockets_dir / "best_prob_p2rank_SYN_0001.json").write_text(
         json.dumps({"Q1": {"max_probability": 0.5, "pocket": "Pocket pocket2  "}}))
     assert pocket_overlap._pipeline_best(pockets_dir, "fpocket") == ("Q1", "2")
     assert pocket_overlap._pipeline_best(pockets_dir, "p2rank") == ("Q1", "pocket2")

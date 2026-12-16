@@ -23,7 +23,7 @@ def _fpocket_locus(tmp_path, name, plddts, pockets):
 
     pockets: {number: (druggability, [residue numbers])}
     """
-    locus = tmp_path / 'PA14_00001'
+    locus = tmp_path / 'SYN_0001'
     (locus / 'Q1').mkdir(parents=True)
     _model(locus / 'Q1' / f'{name}.pdb', plddts)
     folder = locus / 'pockets' / f'{name}_fpocket'
@@ -103,7 +103,7 @@ def test_cached_fpocket_json_gets_plddt(tmp_path):
 
 
 def test_p2rank_best_pocket_skips_low_plddt(tmp_path):
-    locus = tmp_path / 'PA14_00001'
+    locus = tmp_path / 'SYN_0001'
     (locus / 'Q1').mkdir(parents=True)
     _model(locus / 'Q1' / 'AF_Q1.pdb', [30, 30, 90, 90])
     folder = locus / 'pockets' / 'AF_Q1_p2rank'
@@ -135,7 +135,7 @@ def test_full_mode_prefers_structures_with_a_passing_pocket():
 
 
 def _agreement_locus(tmp_path, fpocket_residues, p2rank_residues):
-    locus = tmp_path / 'PA14_00001'
+    locus = tmp_path / 'SYN_0001'
     (locus / 'Q1').mkdir(parents=True)
     _model(locus / 'Q1' / 'AF_Q1.pdb', [90] * 10)
     fp = locus / 'pockets' / 'AF_Q1_fpocket' / 'pockets'
