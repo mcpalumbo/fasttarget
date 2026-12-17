@@ -2027,11 +2027,10 @@ def run_foldseek_human_colabfold_structures(databases_path, output_path, organis
 
     return foldseek_results_mapping
 
-# A gene with no Foldseek hit can be in one of three situations, and they used to
-# be indistinguishable: every one produced the same record with thirteen None
-# fields, so the results table showed 'No hit' whether the search found no human
-# homolog, never ran, or left no readable output. The first is a finding about the
-# protein; the others are failures of the run.
+# A gene with no Foldseek hit is in one of three situations, and the record says
+# which: the search found no human homolog, it never ran, or it left no readable
+# output. The first is a finding about the protein, the others are failures of the
+# run, and thirteen None fields alone cannot tell them apart.
 FOLDSEEK_FIELDS = (
     'query_structure', 'target_foldseek', 'alnlen_foldseek', 'qcov_foldseek',
     'tcov_foldseek', 'lddt_foldseek', 'qtmscore_foldseek', 'ttmscore_foldseek',
@@ -2074,11 +2073,9 @@ def foldseek_human_parser (output_path, organism_name, map_foldseek):
 
     foldseek_dict_file = os.path.join(foldseek_results_path, 'human_foldseek_dict.json')
 
-    # An empty mapping legitimately produces '{}', which file_check sees as content,
-    # so a run made before any structure existed left a 2-byte file that every later
-    # run reused: Foldseek produced 19 result files and all FS_ columns stayed empty.
-    # Recording which loci the parse covered makes the appearance of structures a
-    # cache miss.
+    # An empty parse is a valid result, so existence alone cannot say whether it is
+    # current. Keyed on the loci and result files it covered, a parse made before
+    # the structures existed is a cache miss once they appear.
     parse_parameters = {
         'loci': len(map_foldseek or {}),
         'result_set': files.fileset_fingerprint(
@@ -2182,7 +2179,18 @@ def foldseek_human_colabfold_parser(output_path, organism_name, map_foldseek):
 
     foldseek_dict_file = os.path.join(foldseek_results_path, 'human_foldseek_colabfold_dict.json')
 
-    if not files.file_check(foldseek_dict_file):
+    # An empty parse is a valid result, so existence alone cannot say whether it is
+    # current. Keyed on the loci and result files it covered, a parse made before
+    # the ColabFold models existed is a cache miss once they appear.
+    parse_parameters = {
+        'loci': len(map_foldseek or {}),
+        'result_set': files.fileset_fingerprint(
+            [paths[0] for paths in (map_foldseek or {}).values() if paths]
+        ),
+    }
+
+    if not files.manifest_matches(foldseek_dict_file, parse_parameters,
+                                  label='human_foldseek_colabfold_dict.json'):
 
         print('\nParsing Foldseek ColabFold results...')
         results_foldseek_dict = {}
@@ -2191,6 +2199,7 @@ def foldseek_human_colabfold_parser(output_path, organism_name, map_foldseek):
             print('No Foldseek ColabFold results to parse (empty mapping)')
             with open(foldseek_dict_file, 'w') as f:
                 json.dump({}, f)
+            files.write_manifest(foldseek_dict_file, parse_parameters)
             return {}
 
         for locus_tag, result_files in map_foldseek.items():
@@ -2240,6 +2249,7 @@ def foldseek_human_colabfold_parser(output_path, organism_name, map_foldseek):
                 results_foldseek_dict[locus_tag] = empty_foldseek_record('result_unreadable')
 
         files.dict_to_json(foldseek_results_path, 'human_foldseek_colabfold_dict.json', results_foldseek_dict)
+        files.write_manifest(foldseek_dict_file, parse_parameters)
         print(f'\nFoldseek ColabFold results saved to {foldseek_dict_file}')
         print(f'Total locus_tags with ColabFold matches: {len([v for v in results_foldseek_dict.values() if v["target_foldseek"] is not None])}')
     else:
@@ -2268,14 +2278,12 @@ def merge_foldseek_data (output_path, organism_name):
     foldseek_res_file = os.path.join(foldseek_results_path, 'human_foldseek_dict.json')
     foldseek_mapped_file = os.path.join(offtargets_dir, f'{organism_name}_final_foldseek_results.json')
 
-    # Third cache in the Foldseek chain, and the same trap as the other two: a run
-    # made before any structure existed left '{}' here, which file_check accepts as
-    # content, so the reformat was skipped even once the parsed dict held 19 hits.
-    # Keyed on the dict it reformats, a changed source rebuilds it.
+    # Third cache in the Foldseek chain, with the same trap as the other two: '{}'
+    # from a run made before the structures existed is content to file_check, so the
+    # reformat would be skipped even once the parsed dict holds hits. Keyed on the
+    # dict it reformats, including its checksum, since switching a locus from one
+    # model to another leaves the gene and hit counts unchanged.
     source_dict = files.json_to_dict(foldseek_res_file) if files.file_check(foldseek_res_file) else None
-    # Counts alone missed a changed reference: switching a locus from one model to
-    # another keeps the gene and hit counts, so the old query structures were
-    # reused. The source checksum catches any change to the parsed dict.
     merge_parameters = {
         'source_genes': len(source_dict or {}),
         'source_hits': sum(
@@ -2343,10 +2351,26 @@ def merge_foldseek_colabfold_data(output_path, organism_name):
     foldseek_res_file = os.path.join(foldseek_results_path, 'human_foldseek_colabfold_dict.json')
     foldseek_mapped_file = os.path.join(offtargets_dir, f'{organism_name}_final_foldseek_colabfold_results.json')
 
-    if not files.file_check(foldseek_mapped_file):
-        if files.file_check(foldseek_res_file):
+    # Third cache in the ColabFold chain, with the same trap as the other two: '{}'
+    # from a run made before the models existed is content to file_check, so the
+    # reformat was skipped even once the parsed dict held hits. Keyed on the dict it
+    # reformats, including its checksum, since switching a locus from one model to
+    # another leaves the gene and hit counts unchanged.
+    source_dict = files.json_to_dict(foldseek_res_file) if files.file_check(foldseek_res_file) else None
+    merge_parameters = {
+        'source_genes': len(source_dict or {}),
+        'source_hits': sum(
+            1 for value in (source_dict or {}).values()
+            if isinstance(value, dict) and value.get('target_foldseek') is not None
+        ),
+        'source_sha256': files.sha256_file(foldseek_res_file) if source_dict is not None else None,
+    }
 
-            results_foldseek_dict = files.json_to_dict(foldseek_res_file)
+    if not files.manifest_matches(foldseek_mapped_file, merge_parameters,
+                                  label=f'{organism_name}_final_foldseek_colabfold_results.json'):
+        if source_dict is not None:
+
+            results_foldseek_dict = source_dict
 
             mapped_dict = {}
 
@@ -2372,6 +2396,7 @@ def merge_foldseek_colabfold_data(output_path, organism_name):
                 }
 
             files.dict_to_json(offtargets_dir, f'{organism_name}_final_foldseek_colabfold_results.json', mapped_dict)
+            files.write_manifest(foldseek_mapped_file, merge_parameters)
             print(f'\nFoldseek ColabFold data merged and saved to {foldseek_mapped_file}')
             print(f'Total genes with Foldseek ColabFold results: {len([v for v in mapped_dict.values() if v["target"] is not None])}')
         else:
@@ -2403,9 +2428,9 @@ def final_foldseek_structure_table (output_path, organism_name, mapped_dict):
     # Create a DataFrame with final results
     final_foldseek_file = os.path.join(offtargets_dir, f'{organism_name}_final_foldseek_results.tsv')
 
-    # Cached on existence alone, this table kept reporting 'No hit' for every gene
-    # once it had been built from an empty mapping. Keyed on the mapping it was
-    # built from, a mapping that has since gained hits rebuilds it.
+    # A table of 'No hit' for every gene is what an empty mapping produces, and
+    # existence alone cannot tell it from a finished one. Keyed on the mapping it
+    # was built from, a mapping that has since gained hits rebuilds it.
     table_parameters = {
         'mapped_genes': len(mapped_dict or {}),
         'genes_with_hit': sum(
@@ -2477,7 +2502,23 @@ def final_foldseek_colabfold_structure_table(output_path, organism_name, mapped_
     all_locus_tags = metadata.ref_gbk_locus(output_path, organism_name)
     final_foldseek_file = os.path.join(offtargets_dir, f'{organism_name}_final_foldseek_colabfold_results.tsv')
 
-    if not files.file_check(final_foldseek_file):
+    # A table of 'No hit' for every gene is what an empty mapping produces, and
+    # existence alone cannot tell it from a finished one. Keyed on the mapping it
+    # was built from, a mapping that has since gained hits rebuilds it.
+    table_parameters = {
+        'mapped_genes': len(mapped_dict or {}),
+        'genes_with_hit': sum(
+            1 for value in (mapped_dict or {}).values()
+            if isinstance(value, dict) and value.get('target') is not None
+        ),
+        # Content, not just counts: a changed query structure keeps both counts.
+        'mapped_sha256': hashlib.sha256(
+            json.dumps(mapped_dict or {}, sort_keys=True, default=str).encode()
+        ).hexdigest()[:16],
+    }
+
+    if not files.manifest_matches(final_foldseek_file, table_parameters,
+                                  label=f'{organism_name}_final_foldseek_colabfold_results.tsv'):
 
         rows = []
 
@@ -2505,8 +2546,11 @@ def final_foldseek_colabfold_structure_table(output_path, organism_name, mapped_
         })
 
         final_foldseek_df.to_csv(final_foldseek_file, sep='\t', index=False)
+        files.write_manifest(final_foldseek_file, table_parameters)
 
+        hits = table_parameters['genes_with_hit']
         print(f'Foldseek ColabFold final results saved to {final_foldseek_file}.')
+        print(f'Genes with a ColabFold human structural hit: {hits} of {len(all_locus_tags)}')
 
     else:
         print(f'Foldseek ColabFold final results in {final_foldseek_file}.')
