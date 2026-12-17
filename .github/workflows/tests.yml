@@ -39,6 +39,7 @@ jobs:
             requests \
             urllib3 \
             networkx \
+            scipy \
             tqdm \
             xmltodict \
             pyarrow \
