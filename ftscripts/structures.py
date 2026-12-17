@@ -182,7 +182,10 @@ def parse_uniprot_entry_xml(entry_element):
                 id_refseq = refseq_id.get('id')
                 if id_refseq:
                     refseq_ids.append(id_refseq)
-            refseq_ids = list(set(refseq_ids))  # Remove duplicates   
+            # Deduplicated in a fixed order. Set iteration depends on the hash
+            # seed, so the same entry gave a different Refseq_ProtID order on
+            # every run.
+            refseq_ids = sorted(set(refseq_ids))
             if refseq_ids:
                 result[accession]['Refseq_ProtID'] = refseq_ids if len(refseq_ids) > 1 else refseq_ids[0]
             else:
@@ -190,7 +193,10 @@ def parse_uniprot_entry_xml(entry_element):
 
         # Extract AlphaFold IDs
         alphafold = entry_element.findall('.//up:dbReference[@type="AlphaFoldDB"]', namespaces)
-        result[accession]['AlphaFoldDB'] = alphafold[0].get('id') if alphafold else None
+        # First id in document order, same as the single-entry parser. Skipping the
+        # references with no id keeps the two from disagreeing on the same entry.
+        alphafold_ids = [element.get('id') for element in alphafold if element.get('id')]
+        result[accession]['AlphaFoldDB'] = alphafold_ids[0] if alphafold_ids else None
         
         # Extract PDB references
         pdb_references = entry_element.findall('.//up:dbReference[@type="PDB"]', namespaces)
@@ -285,7 +291,10 @@ def uniprot_protein_annotations(uniprot_id):
                 id_refseq = refseq_id.get('id')
                 if id_refseq:
                     refseq_ids.append(id_refseq)
-            refseq_ids = list(set(refseq_ids))  # Remove duplicates
+            # Deduplicated in a fixed order. Set iteration depends on the hash
+            # seed, so the same entry gave a different Refseq_ProtID order on
+            # every run.
+            refseq_ids = sorted(set(refseq_ids))
             if refseq_ids:
                 result[accession]['Refseq_ProtID'] = refseq_ids if len(refseq_ids) > 1 else refseq_ids[0]
             else:
@@ -293,20 +302,13 @@ def uniprot_protein_annotations(uniprot_id):
         else:
             result[accession]['Refseq_ProtID'] = None
 
-        # Find Alphafold ids
+        # Find Alphafold ids. One id, the first in document order, as the batch
+        # parser does: this went through a set and came back as a list when an
+        # entry had more than one reference, and that list reached structure_id,
+        # where the model's file name is built from it.
         alphafold = root.findall('.//up:dbReference[@type="AlphaFoldDB"]', namespaces)
-        if alphafold:
-            alphafold_ids = []
-            for alphafold_id in alphafold:
-                id_af = alphafold_id.get('id')
-                alphafold_ids.append(id_af)
-            alphafold_ids = list(set(alphafold_ids))  # Remove duplicates
-            if alphafold_ids:
-                result[accession]['AlphaFoldDB'] = alphafold_ids if len(alphafold_ids) > 1 else alphafold_ids[0]
-            else:
-                result[accession]['AlphaFoldDB'] = None
-        else:
-            result[accession]['AlphaFoldDB'] = None
+        alphafold_ids = [element.get('id') for element in alphafold if element.get('id')]
+        result[accession]['AlphaFoldDB'] = alphafold_ids[0] if alphafold_ids else None
 
         # Find PDB references
         pdb_references = root.findall('.//up:dbReference[@type="PDB"]', namespaces)
@@ -1551,8 +1553,11 @@ def collect_structures_for_uniprot(uniprot_id, uni_info, resolution_cutoff = 3.5
                     start = min([s for s in chain_starts if s is not None], default=None)
                     end = max([e for e in chain_ends if e is not None], default=None)
 
-                    #Remove if repeated chain IDs
-                    chain_ids = list(set(chain_ids))
+                    # Repeated chain ids removed, in a fixed order. These are
+                    # joined into the chain column of the summary table, and set
+                    # iteration made it come out 'A;B;C' on one run and 'C;A;B'
+                    # on the next, from the same entry.
+                    chain_ids = sorted(set(chain_ids))
                     if chain_ids and len(chain_ids) > 1:
                         chain_id_str = ';'.join(chain_ids)
                     else:
