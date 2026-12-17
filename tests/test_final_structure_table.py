@@ -624,3 +624,44 @@ def test_a_best_pocket_cache_with_the_current_cutoff_is_reused(organism, structu
 
     assert merged[gene]['fpocket_best_pockets']['P1']['maxDS'] == 0.55
     assert merged[gene]['fpocket_best_pockets']['P1']['pocket'] == 'Pocket 4'
+
+
+def test_a_colabfold_pocket_is_filed_under_the_key_the_final_table_looks_up(
+        organism, structure_dir):
+    """ColabFold models are written as CB_<locus>_unrelaxed1.pdb, so their pocket
+    folders carry that suffix, and the parsers recover the structure id by stripping
+    one underscore-separated token. The final table looks the pockets up under
+    'CB_<locus>'. If either side changed, every ColabFold gene would come out with
+    no pocket and no error.
+    """
+    gene = GENES[0]
+    locus_dir = _alphafold_locus(structure_dir, gene)
+    model = f'CB_{gene}_unrelaxed1'
+    _model(os.path.join(locus_dir, f'{model}.pdb'))
+    _fpocket_folder(locus_dir, model, {1: (0.90, [1, 2])})
+    _p2rank_folder(locus_dir, model, {1: (0.75, [1, 2])})
+
+    merged = _merge(organism, colabfold=True)
+
+    assert list(merged[gene]['fpocket_colabfold_pockets']) == [f'CB_{gene}']
+    assert list(merged[gene]['p2rank_colabfold_pockets']) == [f'CB_{gene}']
+
+
+def test_the_colabfold_scores_reach_the_final_table(organism, structure_dir):
+    gene = GENES[0]
+    locus_dir = _alphafold_locus(structure_dir, gene)
+    model = f'CB_{gene}_unrelaxed1'
+    _model(os.path.join(locus_dir, f'{model}.pdb'))
+    _fpocket_folder(locus_dir, model, {1: (0.90, [1, 2])})
+    _p2rank_folder(locus_dir, model, {1: (0.75, [1, 2])})
+    _summary(structure_dir, gene, [
+        {'uniprot_id': 'P1', 'structure_type': 'ColabFold', 'structure_id': f'CB_{gene}',
+         'method': 'ColabFold', 'is_reference': True},
+    ])
+
+    _merge(organism, colabfold=True)
+    table = _table(organism, colabfold=True)
+
+    row = _row(table, gene)
+    assert row['druggability_score'] == 0.90
+    assert row['p2rank_probability'] == 0.75

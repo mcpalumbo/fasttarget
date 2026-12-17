@@ -205,3 +205,157 @@ def test_a_gene_with_no_reference_structure_is_labelled_as_such(foldseek_results
 
     statuses = dict(zip(table['gene'], table['FS_status']))
     assert statuses[GENES[4]] == 'no_reference_structure'
+
+
+# --- the same chain, with ColabFold models as the query ---------------------
+#
+# These three steps are twins of the three above, and they cached on existence
+# alone while their siblings were keyed on a manifest. A run that reached the
+# off-target module before any ColabFold model existed froze every FS_CB_ column.
+
+@pytest.fixture
+def colabfold_results(organism):
+    """A Foldseek run over ColabFold models that found hits for four of five genes."""
+    output_path, organism_name = organism
+    results_dir = os.path.join(output_path, organism_name, 'offtarget', 'foldseek_results')
+
+    mapping = {}
+    for gene in GENES[:4]:
+        gene_dir = os.path.join(results_dir, f'CB_{gene}_output_foldseek')
+        os.makedirs(gene_dir, exist_ok=True)
+        path = os.path.join(gene_dir, f'CB_{gene}_vs_DB_human_reference_foldseek_results.tsv')
+        with open(path, 'w') as handle:
+            handle.write(
+                'query\ttarget\talnlen\tqcov\ttcov\tlddt\tqtmscore\tttmscore\t'
+                'alntmscore\trmsd\tprob\tpident\tevalue\n'
+            )
+            handle.write(
+                f'CB_{gene}\tHUMAN_{gene}\t250\t0.95\t0.90\t0.70\t0.85\t0.80\t0.88\t2.1\t0.99\t34.5\t1e-40\n'
+            )
+        mapping[gene] = [path]
+    mapping[GENES[4]] = []
+
+    return output_path, organism_name, results_dir, mapping
+
+
+def test_an_empty_colabfold_parse_is_not_reused_once_models_appear(colabfold_results):
+    output_path, organism_name, results_dir, mapping = colabfold_results
+
+    dict_path = os.path.join(results_dir, 'human_foldseek_colabfold_dict.json')
+    with open(dict_path, 'w') as handle:
+        json.dump({}, handle)
+    assert files.file_check(dict_path) is True, 'two bytes look like content'
+
+    parsed = offtargets.foldseek_human_colabfold_parser(output_path, organism_name, mapping)
+
+    assert len(parsed) == len(mapping), 'the stale empty dict was reused'
+    with_hit = [gene for gene, value in parsed.items() if value.get('target_foldseek')]
+    assert sorted(with_hit) == sorted(GENES[:4])
+
+
+def test_an_empty_colabfold_parse_is_reused_when_there_is_still_nothing(organism):
+    output_path, organism_name = organism
+    results_dir = os.path.join(output_path, organism_name, 'offtarget', 'foldseek_results')
+    os.makedirs(results_dir, exist_ok=True)
+
+    assert offtargets.foldseek_human_colabfold_parser(output_path, organism_name, {}) == {}
+
+    dict_path = os.path.join(results_dir, 'human_foldseek_colabfold_dict.json')
+    before = os.path.getmtime(dict_path)
+    assert offtargets.foldseek_human_colabfold_parser(output_path, organism_name, {}) == {}
+    assert os.path.getmtime(dict_path) == before, 'nothing changed, so nothing to redo'
+
+
+def test_the_colabfold_merge_is_not_reused_when_the_parse_changes(colabfold_results):
+    output_path, organism_name, results_dir, mapping = colabfold_results
+    offtarget_dir = os.path.join(output_path, organism_name, 'offtarget')
+
+    merged_path = os.path.join(offtarget_dir, f'{organism_name}_final_foldseek_colabfold_results.json')
+    with open(merged_path, 'w') as handle:
+        json.dump({}, handle)
+
+    offtargets.foldseek_human_colabfold_parser(output_path, organism_name, mapping)
+    merged = offtargets.merge_foldseek_colabfold_data(output_path, organism_name)
+
+    assert len(merged) == len(mapping), 'the stale empty merge was reused'
+    assert sum(1 for value in merged.values() if value.get('target')) == 4
+
+
+def test_the_colabfold_merge_follows_a_model_swapped_for_another(colabfold_results):
+    """Replacing one locus's model keeps the gene and hit counts, so only the
+    checksum of the parsed dict can tell the merge it is out of date."""
+    output_path, organism_name, results_dir, mapping = colabfold_results
+
+    offtargets.foldseek_human_colabfold_parser(output_path, organism_name, mapping)
+    first = offtargets.merge_foldseek_colabfold_data(output_path, organism_name)
+    assert first[GENES[0]]['target'] == f'HUMAN_{GENES[0]}'
+
+    # Same gene, same hit count, different human structure.
+    path = mapping[GENES[0]][0]
+    with open(path) as handle:
+        header, row = handle.read().splitlines()
+    fields = row.split('\t')
+    fields[1] = 'HUMAN_OTHER'
+    with open(path, 'w') as handle:
+        handle.write(header + '\n' + '\t'.join(fields) + '\n')
+
+    offtargets.foldseek_human_colabfold_parser(output_path, organism_name, mapping)
+    second = offtargets.merge_foldseek_colabfold_data(output_path, organism_name)
+    assert second[GENES[0]]['target'] == 'HUMAN_OTHER', 'the stale merge was reused'
+
+
+def test_the_colabfold_table_is_not_reused_when_the_merge_changes(colabfold_results):
+    output_path, organism_name, results_dir, mapping = colabfold_results
+    offtarget_dir = os.path.join(output_path, organism_name, 'offtarget')
+
+    # A table that says No hit for every gene, which is what an empty mapping gives.
+    table_path = os.path.join(offtarget_dir, f'{organism_name}_final_foldseek_colabfold_results.tsv')
+    with open(table_path, 'w') as handle:
+        handle.write('gene\tFS_CB_organism_structure_query\n')
+        for gene in GENES:
+            handle.write(f'{gene}\tNo hit\n')
+
+    offtargets.foldseek_human_colabfold_parser(output_path, organism_name, mapping)
+    merged = offtargets.merge_foldseek_colabfold_data(output_path, organism_name)
+    table = offtargets.final_foldseek_colabfold_structure_table(output_path, organism_name, merged)
+
+    assert len(table) == len(GENES), 'one row per gene regardless of hits'
+    hits = int(table['FS_CB_human_structure_hit'].notna().sum())
+    assert hits == 4, f'the stale No-hit table was reused ({hits} hits)'
+
+
+def test_the_whole_colabfold_chain_runs_clean_from_nothing(colabfold_results):
+    output_path, organism_name, results_dir, mapping = colabfold_results
+
+    parsed = offtargets.foldseek_human_colabfold_parser(output_path, organism_name, mapping)
+    merged = offtargets.merge_foldseek_colabfold_data(output_path, organism_name)
+    table = offtargets.final_foldseek_colabfold_structure_table(output_path, organism_name, merged)
+
+    parsed_hits = sum(1 for value in parsed.values() if value.get('target_foldseek'))
+    merged_hits = sum(1 for value in merged.values() if value.get('target'))
+    table_hits = int(table['FS_CB_human_structure_hit'].notna().sum())
+
+    assert parsed_hits == merged_hits == table_hits == 4
+
+
+def test_the_colabfold_query_structure_is_the_model_not_the_reference(colabfold_results):
+    """The two chains write different columns off the same genes, so a mix-up would
+    report the reference structure in the FS_CB_ columns."""
+    output_path, organism_name, results_dir, mapping = colabfold_results
+
+    offtargets.foldseek_human_colabfold_parser(output_path, organism_name, mapping)
+    merged = offtargets.merge_foldseek_colabfold_data(output_path, organism_name)
+    table = offtargets.final_foldseek_colabfold_structure_table(output_path, organism_name, merged)
+
+    queries = set(table['FS_CB_query_structure'].dropna())
+    assert queries == {f'CB_{gene}' for gene in GENES[:4]}
+
+
+def test_a_colabfold_gene_without_results_is_recorded_rather_than_dropped(colabfold_results):
+    output_path, organism_name, results_dir, mapping = colabfold_results
+
+    parsed = offtargets.foldseek_human_colabfold_parser(output_path, organism_name, mapping)
+
+    assert GENES[4] in parsed
+    assert parsed[GENES[4]]['target_foldseek'] is None
+    assert parsed[GENES[4]]['foldseek_status'] == 'not_searched'
