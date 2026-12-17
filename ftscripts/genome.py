@@ -771,10 +771,8 @@ def core_check_files(output_path, organism_name, container_engine='docker', filt
         
         return pending_files
 
-    # Previously this returned the inner function itself on the failure path,
-    # because the function name was rebound by the assignment below. Worse, the
-    # core programs then ran against missing inputs. Without a genome list there
-    # is nothing to check, so fail with a message that says that.
+    # Without a genome list there is nothing to check, so this raises rather than
+    # letting the core programs run against missing inputs.
     if not files.file_check(genomes_file):
         core_files(output_path, organism_name, container_engine=container_engine, filter_by_host=filter_by_host)
 
@@ -998,8 +996,8 @@ def core_genome_programs(output_path, organism_name, core_threshold=99, identity
                     print(f'Removing incomplete Roary output: {results_dir}')
                     shutil.rmtree(results_dir)
                 print('Running Roary')
-                # These used to be hardcoded to 99/95, so core.min_core_freq and
-                # core.min_identity from the config had no effect on the Roary run.
+                # From the config: core.min_core_freq and core.min_identity, not
+                # fixed values, so the thresholds the user set reach Roary.
                 print(f'Roary parameters: core frequency {core_threshold}%, identity {identity}%')
                 programs.run_roary(roary_out_dir, gff_dir, results_dir, core_threshold=core_threshold, identity=identity, cpus=cpus, container_engine=container_engine)
                 files.write_manifest(genes_csv_file, core_parameters, extra={'program': 'roary'})
@@ -1113,9 +1111,8 @@ def pangenome_output(output_path, organism_name, core_threshold=0.99, tool='roar
     results_dir = os.path.join(roary_out_dir, 'results')
     roary_results_table = os.path.join(conservation_dir, f'core_{tool}.tsv')
 
-    # Each missing input used to fall through to `return roary_table` with the
-    # variable never assigned, surfacing as UnboundLocalError instead of naming
-    # the file that was absent.
+    # Each missing input is named here rather than surfacing further down as an
+    # UnboundLocalError on the table that was never built.
     if not os.path.exists(results_dir):
         raise FileNotFoundError(f'No {label} output found in {roary_out_dir}.')
 
@@ -1185,8 +1182,8 @@ def pangenome_output(output_path, organism_name, core_threshold=0.99, tool='roar
     if empty:
         # Roary drops a genome whose proteins it cannot extract with only a log line
         # ("Could not extract any protein sequences") but keeps its column, so the
-        # reference came out as reference_not_reported everywhere, and an empty
-        # comparator would silently lower every conservation percentage.
+        # reference would come out as reference_not_reported everywhere, and an
+        # empty comparator lowers every conservation percentage.
         raise RuntimeError(
             f'{label} reported no genes for {len(empty)} genome(s): {empty[:10]}; they were '
             f'dropped from the analysis. Check the {label} log (Roary: "Could not extract any '
@@ -1211,8 +1208,8 @@ def pangenome_output(output_path, organism_name, core_threshold=0.99, tool='roar
         core_locus_tag = id_to_locustag_gff(gff_file, gbk_ids)
     else:
         # Without the GFF the Roary IDs cannot be translated to locus tags, so
-        # there is no way to build the table. This used to leave core_locus_tag
-        # unassigned and fail on the next line with no indication of the cause.
+        # there is no way to build the table. Named here rather than failing on the
+        # next line with no indication of the cause.
         raise FileNotFoundError(
             f'{organism_name}.gff not found in {fixed_input_dir} or {gff_dir}; '
             f'cannot map {label} gene IDs to locus tags.'
@@ -1519,11 +1516,11 @@ def localization_prediction(output_path, organism_name, organism_type, container
 
     # PSORTb names its own output after the gram type it was run with, for example
     # 20261111021226_psortb_gramneg.txt. The gram type is in the file name but not
-    # in this pattern, so a result for the wrong organism type used to satisfy the
+    # in this pattern, so a result for the wrong organism type would satisfy the
     # gate: switching psortb.gram_type from 'n' to 'p' over an existing output
-    # directory reused the Gram-negative predictions without a word. The run is
-    # recorded in a manifest instead of being inferred from the name, which varies
-    # by PSORTb version.
+    # directory would reuse the Gram-negative predictions. The run is recorded in a
+    # manifest instead of being inferred from the name, which varies by PSORTb
+    # version.
     file_pattern = os.path.join(localization_dir, "*_psortb_*.txt")
     all_files = sorted(glob.glob(file_pattern))
 

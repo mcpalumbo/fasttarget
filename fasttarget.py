@@ -995,13 +995,11 @@ def merge_final_tables(config, output_path, tables):
 
     # Anchor every merge on the reference gene list from the annotation.
     #
-    # This used to happen only when a ligand source was configured. Without the
-    # anchor the gene set of the output is whichever module's table happens to be
-    # first in the list, and because every join below is a left join, any gene
-    # that module dropped disappears from every other module's columns too. That
-    # made the row set of the results table depend on unrelated config and on
-    # module ordering. The annotated CDS set is the only correct anchor: it is the
-    # user's own gene list, so the output always has exactly one row per gene.
+    # Without the anchor the gene set of the output is whichever module's table
+    # comes first, and because every join below is a left join, a gene that module
+    # dropped disappears from every other module's columns too. The annotated CDS
+    # set is the only correct anchor: it is the user's own gene list, so the output
+    # always has exactly one row per gene.
     reference_genes = list(dict.fromkeys(metadata.ref_gbk_locus(output_path, organism_name)))
 
     if reference_genes:

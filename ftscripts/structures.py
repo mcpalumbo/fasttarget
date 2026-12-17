@@ -182,9 +182,9 @@ def parse_uniprot_entry_xml(entry_element):
                 id_refseq = refseq_id.get('id')
                 if id_refseq:
                     refseq_ids.append(id_refseq)
-            # Deduplicated in a fixed order. Set iteration depends on the hash
-            # seed, so the same entry gave a different Refseq_ProtID order on
-            # every run.
+            # Deduplicated in a fixed order: set iteration depends on the hash
+            # seed, so the same entry would give a different Refseq_ProtID order
+            # on every run.
             refseq_ids = sorted(set(refseq_ids))
             if refseq_ids:
                 result[accession]['Refseq_ProtID'] = refseq_ids if len(refseq_ids) > 1 else refseq_ids[0]
@@ -291,9 +291,9 @@ def uniprot_protein_annotations(uniprot_id):
                 id_refseq = refseq_id.get('id')
                 if id_refseq:
                     refseq_ids.append(id_refseq)
-            # Deduplicated in a fixed order. Set iteration depends on the hash
-            # seed, so the same entry gave a different Refseq_ProtID order on
-            # every run.
+            # Deduplicated in a fixed order: set iteration depends on the hash
+            # seed, so the same entry would give a different Refseq_ProtID order
+            # on every run.
             refseq_ids = sorted(set(refseq_ids))
             if refseq_ids:
                 result[accession]['Refseq_ProtID'] = refseq_ids if len(refseq_ids) > 1 else refseq_ids[0]
@@ -302,10 +302,8 @@ def uniprot_protein_annotations(uniprot_id):
         else:
             result[accession]['Refseq_ProtID'] = None
 
-        # Find Alphafold ids. One id, the first in document order, as the batch
-        # parser does: this went through a set and came back as a list when an
-        # entry had more than one reference, and that list reached structure_id,
-        # where the model's file name is built from it.
+        # One id, the first in document order, as the batch parser gives it: a list
+        # here reaches structure_id, and the model's file name is built from that.
         alphafold = root.findall('.//up:dbReference[@type="AlphaFoldDB"]', namespaces)
         alphafold_ids = [element.get('id') for element in alphafold if element.get('id')]
         result[accession]['AlphaFoldDB'] = alphafold_ids[0] if alphafold_ids else None
@@ -1553,10 +1551,10 @@ def collect_structures_for_uniprot(uniprot_id, uni_info, resolution_cutoff = 3.5
                     start = min([s for s in chain_starts if s is not None], default=None)
                     end = max([e for e in chain_ends if e is not None], default=None)
 
-                    # Repeated chain ids removed, in a fixed order. These are
+                    # Repeated chain ids removed, in a fixed order: these are
                     # joined into the chain column of the summary table, and set
-                    # iteration made it come out 'A;B;C' on one run and 'C;A;B'
-                    # on the next, from the same entry.
+                    # iteration follows the hash seed, so the same entry would come
+                    # out 'A;B;C' on one run and 'C;A;B' on the next.
                     chain_ids = sorted(set(chain_ids))
                     if chain_ids and len(chain_ids) > 1:
                         chain_id_str = ';'.join(chain_ids)
@@ -5640,11 +5638,11 @@ def pipeline_structures(output_path, organism_name, specie_taxid, strain_taxid, 
     structure_dir = os.path.join(output_path, organism_name, 'structures')
     final_table_path = os.path.join(structure_dir, f'{organism_name}_final_structure_summary.tsv')
 
-    # Every option below changes what the summary contains, and the whole pipeline
-    # used to be gated on the summary existing. Enabling uniparc_fallback over an
-    # existing output directory therefore produced a table built without it, with
-    # nothing to say so: the intermediate files have to be cleared by hand, which
-    # is what the message below explains instead of leaving it to be discovered.
+    # Every option below changes what the summary contains, so the pipeline is
+    # gated on them and not on the summary existing. Enabling uniparc_fallback over
+    # an existing output directory would otherwise reuse a table built without it,
+    # with nothing to say so. The intermediate files have to be cleared by hand,
+    # which is what the message below explains.
     pipeline_parameters = {
         # The taxids select the UniProt proteome and order the mapping tiers, so a
         # corrected strain taxid has to invalidate the mapping built with the old one.

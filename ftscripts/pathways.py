@@ -60,8 +60,7 @@ def process_sbml(output_path, organism_name, sbml_file):
 
     programs.run_ubiquitous(sbml_path, metabolism_dir)
 
-    # The message used to be printed whether or not the file had been written, so
-    # a failed run still reported a saved file.
+    # Checked before the message below, so a failed run does not report a saved file.
     ubiquitous_path = os.path.join(metabolism_dir, 'ubiquitous_compounds.txt')
     if not files.file_check(ubiquitous_path):
         raise FileNotFoundError(
@@ -124,9 +123,9 @@ def generate_sif(output_path, organism_name):
 
     programs.run_sbml_to_sif(sbml_path, ubiquitous_file, metabolism_dir)
 
-    # The message used to be printed even when generation had failed, and step 5
-    # then read whatever network.sif happened to be in the directory: a stale file
-    # from an earlier run produced centrality values for the current one.
+    # Step 5 reads network.sif from this directory, so a generation that failed
+    # has to stop here: a stale file from an earlier run would otherwise produce
+    # centrality values for the current one.
     if not files.file_check(sif_path):
         raise FileNotFoundError(f'{sif_path} was not written by the SIF generation step.')
     if previous_sif is not None and os.path.getmtime(sif_path) == previous_sif:
@@ -153,9 +152,8 @@ def process_chokepoint_ptools(output_path, organism_name, chokepoint_file):
     metabolism_dir = os.path.join(output_path, organism_name, 'metabolism')
     chokepoint_path = os.path.join(metabolism_dir, f'{organism_name}_chokepoints.txt')
 
-    # The error used to be logged and the copy from a previous run read instead,
-    # so a wrong path in the config produced the previous organism's chokepoints
-    # without a word.
+    # Raised, not logged: with a wrong path in the config, the copy from a previous
+    # run would be read instead, giving the previous organism's chokepoints.
     if not os.path.exists(chokepoint_file):
         raise FileNotFoundError(f"Chokepoint file '{chokepoint_file}' not found.")
 
@@ -176,8 +174,8 @@ def process_chokepoint_ptools(output_path, organism_name, chokepoint_file):
     consuming_match = re.search(consuming_pattern, text)
     consuming_reactions = consuming_match.group(1).strip().split('\n') if consuming_match else []
 
-    # ''.split('\n') is [''], so an empty section used to yield one chokepoint
-    # named '', and the counts printed below reported it as a real one.
+    # ''.split('\n') is [''], so an empty section yields one blank reaction, which
+    # the counts printed below would report as a chokepoint.
     producing_list = [
         reaction.split('  ', 1)[0] for reaction in producing_reactions
         if reaction.strip()

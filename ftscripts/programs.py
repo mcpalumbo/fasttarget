@@ -1257,8 +1257,8 @@ def run_ubiquitous(sbml_file, out_dir):
     :param out_dir: Output directory path.
     """
     
-    # Each failure below used to be logged and then ignored, so the caller went on
-    # to announce that the file had been written and the step had finished.
+    # These raise rather than being logged and ignored: the caller goes on to
+    # announce that the file was written and the step finished.
     if not os.path.exists(sbml_file):
         raise FileNotFoundError(f"SBML file '{sbml_file}' not found.")
     if not os.path.exists(out_dir):

@@ -427,10 +427,9 @@ def dict_to_json(output_path, file_name, my_dict):
 
     full_path = os.path.join(output_path, file_name)
 
-    # A missing directory used to print a line and return, so the data was
-    # dropped and the caller went on believing it had been written. Every caller
-    # writes into the organism output tree, which the pipeline owns, so creating
-    # the directory is what they all want and removes the silent-loss path.
+    # Created rather than reported: every caller writes into the organism output
+    # tree, which the pipeline owns, so a missing directory is never a reason to
+    # drop the data and let the caller believe it was written.
     if not os.path.isdir(output_path):
         logging.info(f"Creating '{output_path}' to save '{file_name}'.")
         os.makedirs(output_path, exist_ok=True)
@@ -441,9 +440,9 @@ def dict_to_json(output_path, file_name, my_dict):
 
 # ---------------------------------------------------------------- checksum memo
 #
-# A fully cached run used to re-read tens of GB (every comparator genome and its
-# derived files, several times) only to confirm that nothing had changed. A
-# checksum is now reused while the file keeps the same inode, size and mtime_ns,
+# Without this, a fully cached run re-reads tens of GB (every comparator genome
+# and its derived files, several times) only to confirm that nothing has changed.
+# A checksum is reused while the file keeps the same inode, size and mtime_ns,
 # the make/rsync-style check the genome cache already relies on; rewriting a file
 # changes its mtime and forces a real hash. Files modified in the last few seconds
 # are never memoized ("racily clean", as in git): a same-size rewrite inside the
@@ -764,8 +763,8 @@ def read_blast_output(file_path, len=False):
         return blast_output_df
 
     else:
-        # Previously returned None, so callers failed later on None.iterrows()
-        # instead of being told which file was missing.
+        # Raised here, so the caller is told which file is missing rather than
+        # failing later on None.iterrows().
         raise FileNotFoundError(f'BLAST output file not found: {file_path}')
 
 

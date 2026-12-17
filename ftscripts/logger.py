@@ -146,10 +146,9 @@ def setup_logging(log_dir=None, level=logging.INFO, capture_streams=True):
             log_dir = os.path.join(parent_dir, 'logs')
         os.makedirs(log_dir, exist_ok=True)
 
-        # The name used to be accurate to the minute and the file was opened in
-        # 'w' mode, so two runs starting in the same minute, which is normal for
-        # Nextflow tasks, meant the second truncated the first one's log. Seconds
-        # and the pid make the name unique to the run.
+        # Seconds and the pid, so the name is unique to the run: the file is
+        # opened in 'w' mode, and two runs starting in the same minute is normal
+        # for Nextflow tasks.
         stamp = datetime.now().strftime('%Y-%m-%d-%H-%M-%S')
         _log_file_path = os.path.join(log_dir, f'fasttarget_{stamp}_{os.getpid()}.log')
 

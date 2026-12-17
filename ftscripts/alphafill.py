@@ -1611,9 +1611,9 @@ def run_alphafill(output_path: str, organism_name: str, mapping: dict[str, Any],
         status["path_base"] = "../.."
         _atomic_json(cache_root / accession / "download_status.json", _portable_paths(status, root), durable=False)
 
-    # Ligand tables can hold millions of rows. They are written locus by locus
-    # (sorted by gene, accession and ligand id, as before) instead of building
-    # them, and a JSON copy of every ligand, in memory: that used to exceed the RAM.
+    # Ligand tables can hold millions of rows, so they are written locus by locus,
+    # sorted by gene, accession and ligand id. Building them, plus a JSON copy of
+    # every ligand, in memory exceeds the RAM.
     summary_rows, genes_json = [], {}
     category_counter: dict[tuple[str, str, str, str], int] = {}
     mapped_genes = {gene for gene, _ in pairs}
