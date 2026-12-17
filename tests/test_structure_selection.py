@@ -250,3 +250,35 @@ def test_no_folder_is_chosen_when_none_matches_the_reference(tmp_path):
 
     assert _reference_pocket_folder(str(locus), ['AF_OLD_fpocket', 'AF_OLDER_fpocket'], '_fpocket') is None
     assert _reference_pocket_folder(str(locus), ['AF_OLD_fpocket'], '_fpocket') == 'AF_OLD_fpocket'
+
+
+# ------------------------------------------------- the chain column's order
+
+def test_the_chains_of_a_fragmented_protein_are_listed_in_a_fixed_order():
+    """The chain ids are deduplicated and joined into the chain column of the
+    summary table. They went through a set, whose iteration order follows the
+    hash seed, so the same entry gave 'A;B;C' on one run and 'C;A;B' on the next.
+    """
+    info = {
+        'Sequence': 'A' * 200,
+        'PDB_id': [{'ID': '1ABC', 'method': 'X-ray', 'resolution': '2.0 A',
+                    'chains': 'C=1-50, A=51-100, B=101-150'}],
+    }
+
+    rows = collect_structures_for_uniprot('P1', info)
+
+    assert rows[0]['chain'] == 'A;B;C'
+    assert rows[0]['coverage'] == 75.0, 'all three fragments count towards coverage'
+    assert rows[0]['residue_range'] == '1-150', 'the span of the fragments, not of one chain'
+
+
+def test_a_repeated_chain_id_is_listed_once():
+    info = {
+        'Sequence': 'A' * 200,
+        'PDB_id': [{'ID': '1ABC', 'method': 'X-ray', 'resolution': '2.0 A',
+                    'chains': 'B=1-50, A=51-100, B=101-150'}],
+    }
+
+    rows = collect_structures_for_uniprot('P1', info)
+
+    assert rows[0]['chain'] == 'A;B'
