@@ -51,7 +51,7 @@ def gbk_to_gff3(gbk_file, gff_dir):
                             feature.type = 'pseudogene'
                     if feature.location is None:
                         raise ValueError(
-                            f"Missing feature location in {gb_record.id}: {feature.type}"
+                            f"Missing feature location in {record.id}: {feature.type}"
                         )
                     location = feature.location
                     if (len(location.parts) != 1
@@ -61,13 +61,13 @@ def gbk_to_gff3(gbk_file, gff_dir):
                             or location.ref_db is not None):
                         raise ValueError(
                             f"Python GFF fallback cannot safely represent location "
-                            f"{location} in {gb_record.id}; use the BioPerl converter."
+                            f"{location} in {record.id}; use the BioPerl converter."
                         )
                     if "codon_start" in feature.qualifiers:
                         values = feature.qualifiers["codon_start"]
                         if len(values) != 1 or values[0] not in ('1', '2', '3'):
                             raise ValueError(
-                                f"Invalid codon_start in {gb_record.id}: {values}"
+                                f"Invalid codon_start in {record.id}: {values}"
                             )
                 fixed_records.append(record)
 
