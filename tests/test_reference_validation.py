@@ -249,3 +249,76 @@ def test_lookup_legacy_reference_file_without_reference_row_is_used(tmp_path, ca
     _summary(str(locus_dir), 'LOC_F', [['P1', 'PDB', '1ABC', 'X-ray', 2.0, 'A', '1-30', 10.0, 300, False]])
     found, _, _ = _lookup(locus_dir, caplog)
     assert found and found[0].endswith('PDB_1ABC_A_ref.pdb')
+
+
+# --- Reference lookup after a pocket_full_mode run --------------------------------
+#
+# full_mode extracts every structure of the locus with get_chain_all_pdbs, under
+# PDB_<id>_chain_<chains>.pdb, and writes no '_ref' file. The reference is then known
+# only from the summary table, and everything downstream that wants the reference
+# (Foldseek human off-target, the ColabFold gate, the pocket-to-reference match) has
+# to find it under the name that run wrote.
+
+
+def test_lookup_finds_the_reference_a_full_mode_run_extracted(tmp_path, caplog):
+    locus_dir = tmp_path / 'LOC_G'
+    (locus_dir / 'P1').mkdir(parents=True)
+    _pdb(locus_dir / 'P1' / 'PDB_1ABC.pdb', 'A', 200)
+    _pdb(locus_dir / 'P1' / 'PDB_1ABC_chain_A.pdb', 'A', 200)
+    _summary(str(locus_dir), 'LOC_G', [['P1', 'PDB', '1ABC', 'X-ray', 2.0, 'A', '1-200', 100.0, 200, True]])
+    found, warnings, _ = _lookup(locus_dir, caplog)
+    assert found and found[0].endswith('PDB_1ABC_chain_A.pdb')
+    assert not warnings
+
+
+def test_a_ref_file_is_preferred_over_the_full_mode_name(tmp_path, caplog):
+    """A locus that has both keeps using the '_ref' file, as a non-full run always did."""
+    locus_dir = tmp_path / 'LOC_H'
+    (locus_dir / 'P1').mkdir(parents=True)
+    _pdb(locus_dir / 'P1' / 'PDB_1ABC_A_ref.pdb', 'A', 200)
+    _pdb(locus_dir / 'P1' / 'PDB_1ABC_chain_A.pdb', 'A', 200)
+    _summary(str(locus_dir), 'LOC_H', [['P1', 'PDB', '1ABC', 'X-ray', 2.0, 'A', '1-200', 100.0, 200, True]])
+    found, _, _ = _lookup(locus_dir, caplog)
+    assert found and found[0].endswith('PDB_1ABC_A_ref.pdb')
+
+
+def test_the_full_mode_extractor_writes_the_name_the_lookup_builds(tmp_path):
+    """
+    The contract between the two: get_chain_all_pdbs_for_locus names the file and
+    find_reference_structure_from_summary rebuilds that name from the summary row.
+    Either side drifting leaves the locus with no reference.
+    """
+    locus = 'LOC_I'
+    locus_dir = tmp_path / locus
+    (locus_dir / 'P1').mkdir(parents=True)
+    _pdb(locus_dir / 'P1' / 'PDB_1ABC.pdb', 'A', 200)
+    _pdb(locus_dir / 'P1' / 'PDB_2DEF.pdb', 'A', 150)
+    _summary(str(locus_dir), locus, [
+        ['P1', 'PDB', '1ABC', 'X-ray', 2.0, 'A', '1-200', 100.0, 200, False],
+        ['P1', 'PDB', '2DEF', 'X-ray', 1.5, 'A', '1-150', 75.0, 200, True],
+    ])
+
+    structures.get_chain_all_pdbs_for_locus(locus, str(locus_dir))
+
+    extracted = sorted(os.path.basename(p) for p in
+                       os.listdir(locus_dir / 'P1') if '_chain_' in p)
+    assert extracted == ['PDB_1ABC_chain_A.pdb', 'PDB_2DEF_chain_A.pdb']
+
+    found = structures.find_reference_structure_from_summary(str(locus_dir))
+    assert found and found[0].endswith('PDB_2DEF_chain_A.pdb')
+
+
+def test_both_chain_namings_agree_on_the_chain_suffix():
+    """
+    The reference name and the full-mode name differ only in where the chains go, so
+    they must compact a long chain list the same way or the lookup builds a name that
+    was never written.
+    """
+    for chains in (['A'], ['A', 'B'], ['A', 'B', 'C', 'D', 'E'], list('ABCDEFGH'), ['0'], ['NA']):
+        reference = structures.reference_chain_filename('1ABC', chains)
+        full_mode = structures.all_chains_filename('1ABC', chains)
+        suffix = structures.chains_filename_suffix(chains)
+        assert reference == f'PDB_1ABC_{suffix}_ref.pdb'
+        assert full_mode == f'PDB_1ABC_chain_{suffix}.pdb'
+
+    assert structures.chains_filename_suffix(list('ABCDEFGH')) == 'A_to_H_multi'

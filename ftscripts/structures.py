@@ -2568,18 +2568,7 @@ def get_chain_all_pdbs_for_locus(locus_tag, locus_dir):
         pdb_file_path = os.path.join(uniprot_dir, f"PDB_{struct_id}.pdb")
         cif_file_path = os.path.join(uniprot_dir, f"PDB_{struct_id}.cif")
 
-        # Build output filename
-        if len(chain_ids) > 1:
-            if len(chain_ids) <= 5:
-                chains_suffix = '_'.join(chain_ids)
-            else:
-                chains_suffix = f"{chain_ids[0]}_to_{chain_ids[-1]}_multi"
-        else:
-            chains_suffix = chain_ids[0]
-
-        output_chain_file = os.path.join(
-            uniprot_dir, f"PDB_{struct_id}_chain_{chains_suffix}.pdb"
-        )
+        output_chain_file = os.path.join(uniprot_dir, all_chains_filename(struct_id, chain_ids))
 
         # Check file validity
         try:
@@ -3190,17 +3179,34 @@ def parse_chain_field(chain_field):
         return ['A']
     return [c.strip() for c in chain_field.split(';') if c.strip()]
 
+def chains_filename_suffix(chain_ids):
+    """
+    The chain part of an extracted-chain file name. Long chain lists use compact
+    notation to limit the name length. Shared by both namings below, which must
+    agree on it: the reference of a full-mode run is resolved by building the
+    name that run wrote.
+    """
+    if len(chain_ids) > 5:
+        return f"{chain_ids[0]}_to_{chain_ids[-1]}_multi"
+    return '_'.join(chain_ids)
+
 def reference_chain_filename(struct_id, chain_ids):
     """
     File name of the extracted reference chain(s) for a PDB entry, e.g.
-    PDB_6U5B_0_ref.pdb. Long chain lists use compact notation to limit the name length.
+    PDB_6U5B_0_ref.pdb, as get_chain_reference_structure_for_locus writes it.
     Multi-character chains are saved as .cif by extract_chain_from_cif, with the same stem.
     """
-    if len(chain_ids) > 5:
-        chains_suffix = f"{chain_ids[0]}_to_{chain_ids[-1]}_multi"
-    else:
-        chains_suffix = '_'.join(chain_ids)
-    return f"PDB_{struct_id}_{chains_suffix}_ref.pdb"
+    return f"PDB_{struct_id}_{chains_filename_suffix(chain_ids)}_ref.pdb"
+
+def all_chains_filename(struct_id, chain_ids):
+    """
+    File name of the extracted chain(s) as get_chain_all_pdbs_for_locus writes it,
+    e.g. PDB_1KNX_chain_A.pdb. Full mode extracts every structure of the locus under
+    this name, the reference included, and writes no '_ref' file: there the reference
+    is known from the summary table, not from the file name.
+    Multi-character chains are saved as .cif by extract_chain_from_cif, with the same stem.
+    """
+    return f"PDB_{struct_id}_chain_{chains_filename_suffix(chain_ids)}.pdb"
 
 def _pdb_rows_passing_cutoffs(summary_df, resolution_cutoff=3.5, coverage_cutoff=40.0):
     """
@@ -3276,8 +3282,14 @@ def find_reference_structure_from_summary(locus_dir, colabfold=False):
 
     candidates = []
     if struct_type == 'pdb':
-        ref_pdb = os.path.join(uniprot_dir, reference_chain_filename(struct_id, parse_chain_field(row['chain'])))
-        candidates = [ref_pdb, ref_pdb[:-len('.pdb')] + '.cif']
+        chain_ids = parse_chain_field(row['chain'])
+        ref_pdb = os.path.join(uniprot_dir, reference_chain_filename(struct_id, chain_ids))
+        # pocket_full_mode extracts every chain of the locus under PDB_<id>_chain_<chains>.pdb
+        # and writes no '_ref' file, so the reference of such a run is looked for under that
+        # name as well. The '_ref' names come first, so a run that has one keeps using it.
+        full_mode_pdb = os.path.join(uniprot_dir, all_chains_filename(struct_id, chain_ids))
+        candidates = [ref_pdb, ref_pdb[:-len('.pdb')] + '.cif',
+                      full_mode_pdb, full_mode_pdb[:-len('.pdb')] + '.cif']
     elif struct_type == 'alphafold':
         candidates = [os.path.join(uniprot_dir, f"AF_{uniprot_id.strip() or struct_id}.pdb")]
     elif struct_type == 'colabfold':
