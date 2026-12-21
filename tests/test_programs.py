@@ -144,6 +144,41 @@ def test_roary_receives_the_configured_thresholds(containers, tmp_path):
     assert command[command.index('-p') + 1] == '3'
 
 
+def test_roary_and_panaroo_are_told_the_genetic_code(containers, tmp_path):
+    """
+    Both translate every CDS before clustering and both default to table 11, under
+    which a CDS with an in-frame TGA reads as truncated and is dropped. In a genome
+    that uses table 4 (TGA is tryptophan) that is most of the genes, so the core
+    genome would be computed from the minority that happen to have no TGA.
+    """
+    gff_dir = os.path.join(str(tmp_path), 'gff')
+    os.makedirs(gff_dir)
+    with open(os.path.join(gff_dir, 'a.gff'), 'w') as handle:
+        handle.write('##gff-version 3\n')
+    with open(os.path.join(str(tmp_path), 'gff_list.txt'), 'w') as handle:
+        handle.write('gff/a.gff\n')
+
+    programs.run_roary(str(tmp_path), gff_dir, os.path.join(str(tmp_path), 'results'),
+                       translation_table=4)
+    command = containers[0]['command']
+    assert command[command.index('-t') + 1] == '4'
+
+    programs.run_panaroo(str(tmp_path), 'gff_list.txt', 'results', translation_table=4)
+    command = containers[1]['command']
+    assert command[command.index('--codon-table') + 1] == '4'
+
+
+def test_the_genetic_code_defaults_to_eleven(containers, tmp_path):
+    gff_dir = os.path.join(str(tmp_path), 'gff')
+    os.makedirs(gff_dir)
+    with open(os.path.join(gff_dir, 'a.gff'), 'w') as handle:
+        handle.write('##gff-version 3\n')
+
+    programs.run_roary(str(tmp_path), gff_dir, os.path.join(str(tmp_path), 'results'))
+    command = containers[0]['command']
+    assert command[command.index('-t') + 1] == '11'
+
+
 def test_roary_without_input_files_is_an_error(tmp_path, containers):
     gff_dir = os.path.join(str(tmp_path), 'gff')
     os.makedirs(gff_dir)

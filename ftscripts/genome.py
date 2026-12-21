@@ -210,6 +210,40 @@ def gbk_locus_strain_host(gbk_file):
 
     return locus_tag_list, strain, host
 
+def gbk_translation_table(gbk_file, default=11):
+    """
+    NCBI genetic code of a genome, read from the transl_table qualifier of its CDS.
+
+    Roary and Panaroo both translate every CDS before clustering and both assume
+    table 11, so a genome that uses another code loses the genes whose in-frame TGA
+    (tryptophan in table 4) reads as a premature stop. The GenBank file states the
+    code, so it is taken from there rather than asked for in the config.
+
+    The most frequent value wins: a handful of CDS may carry a different qualifier
+    (selenocysteine readthrough, a misannotation) without that being the genome's code.
+
+    :param gbk_file: GenBank file path.
+    :param default: Code to assume when no CDS declares one.
+    :return: The genetic code as an int.
+    """
+    counts = {}
+    for record in SeqIO.parse(gbk_file, 'genbank'):
+        for feature in record.features:
+            if feature.type != 'CDS':
+                continue
+            for value in feature.qualifiers.get('transl_table', []):
+                try:
+                    table = int(str(value).strip())
+                except (TypeError, ValueError):
+                    continue
+                counts[table] = counts.get(table, 0) + 1
+
+    if not counts:
+        return default
+    # Ties broken by the lower code, so the answer does not depend on dict order.
+    return min(counts, key=lambda table: (-counts[table], table))
+
+
 def gbk_to_fasta(gbk_file, output_file_fna=None, output_file_faa=None, output_file_ffn=None):
     """
     Generates the .faa, .fna, and/or .ffn files for a GenBank file.
@@ -944,7 +978,7 @@ def prepare_panaroo_inputs(gff_dir, panaroo_gff_dir):
     return sorted(sources)
 
 
-def core_genome_programs(output_path, organism_name, core_threshold=99, identity=95, cpus=multiprocessing.cpu_count(), program_list=['roary','corecruncher'], container_engine='docker', panaroo_mode='strict'):
+def core_genome_programs(output_path, organism_name, core_threshold=99, identity=95, cpus=multiprocessing.cpu_count(), program_list=['roary','corecruncher'], container_engine='docker', panaroo_mode='strict', translation_table=None):
 
     """
     Run Roary and CoreCruncher programs for the core genomes analysis of the given organism.
@@ -959,12 +993,22 @@ def core_genome_programs(output_path, organism_name, core_threshold=99, identity
     :param cpus: Number of CPUs to use.
     :param program_list: List of programs to run, can be 'roary', 'corecruncher', or both.
     :param container_engine: Container engine to use ('docker' or 'singularity').
+    :param translation_table: Genetic code for Roary and Panaroo, which translate every CDS
+        before clustering. None reads it from the organism's own GenBank file. CoreCruncher
+        takes the proteins as annotated, so it needs none.
     
     """
 
     conservation_dir = os.path.join(output_path, organism_name, 'conservation')
     gff_dir = os.path.join(conservation_dir, 'roary_output','gff')
     fasta_dir = os.path.join(conservation_dir, 'corecruncher_output','faa')
+
+    if translation_table is None:
+        reference_gbk = os.path.join(output_path, organism_name, 'genome', f'{organism_name}.gbk')
+        translation_table = gbk_translation_table(reference_gbk) if files.file_check(reference_gbk) else 11
+    if translation_table != 11:
+        print(f'Genetic code {translation_table}: Roary and Panaroo are told to use it '
+              f'instead of their default (11).')
 
     def core_parameters_for(input_dir, pattern):
         """
@@ -979,6 +1023,7 @@ def core_genome_programs(output_path, organism_name, core_threshold=99, identity
         return {
             'min_core_freq': core_threshold,
             'min_identity': identity,
+            'translation_table': translation_table,
             'genome_count': len(genomes),
             'genome_set': files.fileset_fingerprint(genomes),
         }
@@ -998,8 +1043,9 @@ def core_genome_programs(output_path, organism_name, core_threshold=99, identity
                 print('Running Roary')
                 # From the config: core.min_core_freq and core.min_identity, not
                 # fixed values, so the thresholds the user set reach Roary.
-                print(f'Roary parameters: core frequency {core_threshold}%, identity {identity}%')
-                programs.run_roary(roary_out_dir, gff_dir, results_dir, core_threshold=core_threshold, identity=identity, cpus=cpus, container_engine=container_engine)
+                print(f'Roary parameters: core frequency {core_threshold}%, identity {identity}%, '
+                      f'genetic code {translation_table}')
+                programs.run_roary(roary_out_dir, gff_dir, results_dir, core_threshold=core_threshold, identity=identity, cpus=cpus, container_engine=container_engine, translation_table=translation_table)
                 files.write_manifest(genes_csv_file, core_parameters, extra={'program': 'roary'})
                 print('Finished')
             else:
@@ -1026,10 +1072,11 @@ def core_genome_programs(output_path, organism_name, core_threshold=99, identity
                     handle.writelines(f'gff/{name}\n' for name in names)
                 print('Running Panaroo')
                 print(f'Panaroo parameters: identity {identity}%, core frequency {core_threshold}%, '
-                      f'clean mode {panaroo_mode}')
+                      f'clean mode {panaroo_mode}, genetic code {translation_table}')
                 programs.run_panaroo(panaroo_dir, 'gff_list.txt', 'results', identity=identity,
                                      core_threshold=core_threshold, mode=panaroo_mode, cpus=cpus,
-                                     container_engine=container_engine)
+                                     container_engine=container_engine,
+                                     translation_table=translation_table)
                 if not files.file_check(panaroo_csv):
                     raise RuntimeError(f'Panaroo finished without {panaroo_csv}')
                 files.write_manifest(panaroo_csv, core_parameters, extra={'program': 'panaroo'})

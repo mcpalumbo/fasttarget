@@ -236,6 +236,107 @@ def test_corecruncher_empty_core_is_a_valid_result(organism):
     assert len(table) == len(GENES)
 
 
+# ------------------------------------------------------------- genetic code
+
+
+def _set_genetic_code(output_path, organism_name, table):
+    """Put a transl_table qualifier on every CDS of the organism's own GenBank file."""
+    from Bio import SeqIO
+
+    path = os.path.join(output_path, organism_name, 'genome', f'{organism_name}.gbk')
+    records = list(SeqIO.parse(path, 'genbank'))
+    for record in records:
+        for feature in record.features:
+            if feature.type == 'CDS':
+                feature.qualifiers['transl_table'] = [str(table)]
+    with open(path, 'w') as handle:
+        SeqIO.write(records, handle, 'genbank')
+    return path
+
+
+def test_the_genetic_code_is_read_from_the_organism_genbank(organism):
+    output_path, organism_name = organism
+    path = os.path.join(output_path, organism_name, 'genome', f'{organism_name}.gbk')
+
+    # No qualifier: the NCBI default for bacteria.
+    assert genome.gbk_translation_table(path) == 11
+
+    _set_genetic_code(output_path, organism_name, 4)
+    assert genome.gbk_translation_table(path) == 4
+
+
+def test_a_stray_qualifier_does_not_decide_the_genetic_code(organism):
+    """One CDS annotated differently (readthrough, a misannotation) is not the genome."""
+    from Bio import SeqIO
+
+    output_path, organism_name = organism
+    path = _set_genetic_code(output_path, organism_name, 4)
+    records = list(SeqIO.parse(path, 'genbank'))
+    cds = [f for f in records[0].features if f.type == 'CDS']
+    cds[0].qualifiers['transl_table'] = ['11']
+    with open(path, 'w') as handle:
+        SeqIO.write(records, handle, 'genbank')
+
+    assert genome.gbk_translation_table(path) == 4
+
+
+def test_roary_is_run_with_the_organism_genetic_code(organism, monkeypatch):
+    """
+    Roary and Panaroo translate every CDS with table 11 unless told otherwise, and
+    drop the ones that then read as truncated. For a genome that uses table 4 that is
+    most of them, so the core genome comes out of whichever genes have no TGA.
+    """
+    from ftscripts import programs
+
+    output_path, organism_name = organism
+    write_roary_inputs(output_path, organism_name, {GENES[0]: 10}, genomes=10)
+    _set_genetic_code(output_path, organism_name, 4)
+
+    genes_csv = os.path.join(output_path, organism_name, 'conservation', 'roary_output',
+                             'results', 'gene_presence_absence.csv')
+    os.remove(genes_csv)
+
+    recorded = {}
+
+    def fake_run_roary(*args, **kwargs):
+        recorded.update(kwargs)
+        os.makedirs(os.path.dirname(genes_csv), exist_ok=True)
+        with open(genes_csv, 'w') as handle:
+            handle.write('Gene\n')
+
+    monkeypatch.setattr(programs, 'run_roary', fake_run_roary)
+    genome.core_genome_programs(output_path, organism_name, core_threshold=99, identity=95,
+                                cpus=1, program_list=['roary'])
+
+    assert recorded['translation_table'] == 4
+
+
+def test_a_core_run_made_under_another_genetic_code_is_not_reused(organism):
+    """
+    The clustering depends on the code, so a run made before the code was passed is
+    not the run the current parameters describe.
+    """
+    output_path, organism_name = organism
+    write_roary_inputs(output_path, organism_name, {GENES[0]: 10}, genomes=10)
+    _set_genetic_code(output_path, organism_name, 4)
+
+    genes_csv = os.path.join(output_path, organism_name, 'conservation', 'roary_output',
+                             'results', 'gene_presence_absence.csv')
+    gff_dir = os.path.join(output_path, organism_name, 'conservation', 'roary_output', 'gff')
+    names = sorted(os.listdir(gff_dir))
+    files.write_manifest(genes_csv, {
+        'min_core_freq': 99, 'min_identity': 95, 'translation_table': 11,
+        'genome_count': len(names),
+        'genome_set': files.fileset_fingerprint([os.path.join(gff_dir, n) for n in names]),
+    })
+
+    with pytest.raises(RuntimeError) as error:
+        genome.core_genome_programs(output_path, organism_name, core_threshold=99, identity=95,
+                                    cpus=1, program_list=['roary'])
+    assert 'translation_table 11 -> 4' in str(error.value)
+    assert os.path.exists(genes_csv), 'an expensive output must never be deleted'
+
+
 # ------------------------------------------------------- expensive-run refusals
 
 def test_changed_core_parameters_refuse_to_reuse_an_expensive_run(organism):

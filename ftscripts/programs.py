@@ -767,7 +767,7 @@ def run_genbank2gff3(input, output, container_engine='docker'):
         logging.exception(f'Error running bp_genbank2gff3.pl: {e}')
         raise
 
-def run_roary(work_dir, input, output, core_threshold=99, identity=95, cluster_number=50000,cpus=multiprocessing.cpu_count(), container_engine='docker'):
+def run_roary(work_dir, input, output, core_threshold=99, identity=95, cluster_number=50000,cpus=multiprocessing.cpu_count(), container_engine='docker', translation_table=11):
 
     """
     Runs the docker image sangerpathogens/roary, a pan genome pipeline. Default options.
@@ -781,6 +781,10 @@ def run_roary(work_dir, input, output, core_threshold=99, identity=95, cluster_n
     :param cpus: Number of threads.
     :param cluster_number: Cluster sequences. Default 50000.
     :param container_engine: 'docker' or 'singularity'. Default is 'docker'.
+    :param translation_table: NCBI genetic code of the organism (Roary -t). Roary translates
+        every CDS before clustering, so a genome that does not use table 11 needs its own:
+        under table 11 a CDS with an in-frame TGA reads as truncated and is dropped. In
+        Mollicutes (table 4, where TGA is tryptophan) that is most of the genome.
 
     """
 
@@ -805,6 +809,7 @@ def run_roary(work_dir, input, output, core_threshold=99, identity=95, cluster_n
             "-g", str(cluster_number),
             "-cd", str(core_threshold),
             "-i", str(identity),
+            "-t", str(translation_table),
             "-f", output_rel
         ] + gff_files_rel
 
@@ -858,7 +863,7 @@ PANAROO_IMAGE = 'staphb/panaroo:1.8.0'
 
 
 def run_panaroo(work_dir, gff_list, output_dir, identity=95, core_threshold=99, mode='strict',
-                cpus=multiprocessing.cpu_count(), container_engine='docker'):
+                cpus=multiprocessing.cpu_count(), container_engine='docker', translation_table=11):
     """
     Run Panaroo (graph-based pangenome; corrects fragmented, missing and contaminant
     annotations) in the pinned staphb/panaroo image.
@@ -871,11 +876,15 @@ def run_panaroo(work_dir, gff_list, output_dir, identity=95, core_threshold=99, 
     :param mode: Panaroo --clean-mode: strict, moderate or sensitive.
     :param cpus: Number of threads.
     :param container_engine: 'docker' or 'singularity'.
+    :param translation_table: NCBI genetic code of the organism (Panaroo --codon-table).
+        Like Roary, Panaroo translates each CDS and drops the ones that come out with a
+        premature stop, so a genome that does not use table 11 needs its own.
     """
     command = [
         'panaroo', '-i', gff_list, '-o', output_dir,
         '--clean-mode', mode, '--remove-invalid-genes',
         '-c', str(identity / 100), '--core_threshold', str(core_threshold / 100),
+        '--codon-table', str(translation_table),
         '-t', str(cpus),
     ]
     work_dir = os.path.abspath(work_dir)
