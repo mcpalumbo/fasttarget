@@ -132,7 +132,7 @@ def test_the_hits_of_every_genome_end_up_sorted_in_one_parquet(consolidated):
 
     table = pq.read_table(parquet)
 
-    assert table.schema == offtargets.MICROBIOME_HIT_SCHEMA
+    assert [(f.name, f.type) for f in table.schema] == [(f.name, f.type) for f in offtargets.MICROBIOME_HIT_SCHEMA]
     keys = list(zip(table.column('gene').to_pylist(),
                     table.column('representative_genome_id').to_pylist()))
     assert keys == [('SYN_0001', 'G1'), ('SYN_0001', 'G2'), ('SYN_0001', 'G3'),

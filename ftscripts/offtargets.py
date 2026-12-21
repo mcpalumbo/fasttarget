@@ -486,7 +486,12 @@ def _validate_consolidated_microbiome_parquet(
     :raises ValueError: If any schema or content validation fails.
     """
     parquet_file = pq.ParquetFile(parquet_path)
-    if parquet_file.schema_arrow != MICROBIOME_HIT_SCHEMA:
+    # Names and types only: DuckDB 2 marks the columns of the sorted copy NOT
+    # NULL, which an exact schema comparison took for a different table. The
+    # values are checked for nulls separately.
+    written = [(field.name, field.type) for field in parquet_file.schema_arrow]
+    expected = [(field.name, field.type) for field in MICROBIOME_HIT_SCHEMA]
+    if written != expected:
         raise ValueError(
             f"Unexpected consolidated hit schema in {parquet_path}: "
             f"{parquet_file.schema_arrow}."
