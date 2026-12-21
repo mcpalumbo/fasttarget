@@ -308,6 +308,23 @@ def test_a_failed_silva_panel_keeps_the_catalogue_counts(recorder):
     assert fasttarget.failed_steps() == ['Silva core annotation']
 
 
+def test_a_failed_catalogue_does_not_skip_the_next_one(recorder):
+    def search(*args):
+        if args[3] == 'human-gut':
+            raise RuntimeError('DIAMOND crashed')
+    recorder.stub(fasttarget.offtargets, 'microbiome_offtarget_blast_species', search)
+    recorder.stub(fasttarget.offtargets, 'microbiome_species_parse',
+                  lambda *args, **kwargs: (_table(args[3]),))
+    catalogues = [{'name': 'human-gut', 'identity_filter': 30, 'coverage_filter': 70},
+                  {'name': 'human-oral', 'identity_filter': 30, 'coverage_filter': 70}]
+    config = _config('synth', offtarget=dict(OFFTARGET, microbiome=True, microbiome_catalogues=catalogues))
+
+    tables = fasttarget.offtarget_module(config, '/db', '/out', 1)
+
+    assert [t.columns[1] for t in tables] == ['human-oral']
+    assert fasttarget.failed_steps() == ['human-gut microbiome offtarget analysis']
+
+
 def test_foldseek_without_reference_structures_is_a_recorded_failure(recorder):
     recorder.stub(fasttarget.structures, 'get_all_reference_structures', {'SYN_0001': None})
     recorder.stub(fasttarget.offtargets, 'run_foldseek_human_structures', error=AssertionError('ran'))
@@ -428,7 +445,21 @@ def test_a_metadata_table_without_a_known_separator_is_recorded(organism, tmp_pa
     config = _config(organism_name, metadata={'enabled': True, 'meta_tables': [str(table)]})
 
     assert fasttarget.metadata_loading(config, output_path) == []
-    assert fasttarget.failed_steps() == ['metadata analysis']
+    assert fasttarget.failed_steps() == [f'metadata table {table}']
+
+
+def test_a_bad_metadata_table_does_not_drop_the_next_one(organism, tmp_path):
+    output_path, organism_name = organism
+    bad = tmp_path / 'bad.txt'
+    bad.write_text('gene essential\nSYN_0001 yes\n')
+    good = tmp_path / 'good.tsv'
+    good.write_text('gene\tessential\nSYN_0002\tno\n')
+    config = _config(organism_name, metadata={'enabled': True, 'meta_tables': [str(bad), str(good)]})
+
+    tables = fasttarget.metadata_loading(config, output_path)
+
+    assert [t['gene'].tolist() for t in tables] == [['SYN_0002']]
+    assert fasttarget.failed_steps() == [f'metadata table {bad}']
 
 
 # ------------------------------------------------------------ ligand sources

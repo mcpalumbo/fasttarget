@@ -594,49 +594,55 @@ def offtarget_module(config, databases_path, output_path, cpus):
                         4,
                     )
                     for catalogue in config.offtarget["microbiome_catalogues"]:
-                        catalogue_name = catalogue['name']
-                        identity_filter = float(catalogue['identity_filter'])
-                        coverage_filter = float(catalogue['coverage_filter'])
-                        print(f"----- {catalogue_name}: DIAMOND search -----")
-                        offtargets.microbiome_offtarget_blast_species(
-                            databases_path,
-                            output_path,
-                            organism_name,
-                            catalogue_name,
-                            identity_filter,
-                            coverage_filter,
-                            cpus,
-                            threads_per_genome,
-                        )
-                        logging.info(
-                            "%s microbiome search finished with identity=%s and coverage=%s",
-                            catalogue_name,
-                            identity_filter,
-                            coverage_filter,
-                        )
-                        result_tables = offtargets.microbiome_species_parse(
-                            databases_path,
-                            output_path,
-                            organism_name,
-                            catalogue_name,
-                            identity_filter,
-                            coverage_filter,
-                            export_taxonomy_details=True,
-                        )
-                        module_tables.extend(result_tables)
-                        if catalogue_name == "human-gut":
-                            try:
-                                module_tables.append(offtargets.microbiome_silva_core_parse(
-                                    databases_path, output_path, organism_name,
-                                ))
-                            except Exception as error:
-                                record_failure('Silva core annotation', error)
-                            try:
-                                module_tables.append(offtargets.microbiome_silva_prevalence_parse(
-                                    databases_path, output_path, organism_name,
-                                ))
-                            except Exception as error:
-                                record_failure('Silva prevalence annotation', error)
+                        # Each catalogue on its own: the searches do not depend on each other,
+                        # so a failed one must not skip the catalogues after it.
+                        try:
+                            catalogue_name = catalogue['name']
+                            identity_filter = float(catalogue['identity_filter'])
+                            coverage_filter = float(catalogue['coverage_filter'])
+                            print(f"----- {catalogue_name}: DIAMOND search -----")
+                            offtargets.microbiome_offtarget_blast_species(
+                                databases_path,
+                                output_path,
+                                organism_name,
+                                catalogue_name,
+                                identity_filter,
+                                coverage_filter,
+                                cpus,
+                                threads_per_genome,
+                            )
+                            logging.info(
+                                "%s microbiome search finished with identity=%s and coverage=%s",
+                                catalogue_name,
+                                identity_filter,
+                                coverage_filter,
+                            )
+                            result_tables = offtargets.microbiome_species_parse(
+                                databases_path,
+                                output_path,
+                                organism_name,
+                                catalogue_name,
+                                identity_filter,
+                                coverage_filter,
+                                export_taxonomy_details=True,
+                            )
+                            module_tables.extend(result_tables)
+                            if catalogue_name == "human-gut":
+                                try:
+                                    module_tables.append(offtargets.microbiome_silva_core_parse(
+                                        databases_path, output_path, organism_name,
+                                    ))
+                                except Exception as error:
+                                    record_failure('Silva core annotation', error)
+                                try:
+                                    module_tables.append(offtargets.microbiome_silva_prevalence_parse(
+                                        databases_path, output_path, organism_name,
+                                    ))
+                                except Exception as error:
+                                    record_failure('Silva prevalence annotation', error)
+                        except Exception as error:
+                            name = catalogue.get('name') if isinstance(catalogue, dict) else catalogue
+                            record_failure(f'{name} microbiome offtarget analysis', error)
                     logging.info('Microbiome offtarget analysis finished')
                     print('----- Finished -----')
                             
@@ -841,23 +847,27 @@ def metadata_loading(config, output_path):
         try:
             print_stylized('METADATA')
             for table in config.metadata['meta_tables']:
-                print(f'----- Loading metadata table: {table} -----')
-                shutil.copy(table, os.path.join(output_path, organism_name, 'metadata'))
-                with open(table, 'r') as file:
-                    first_line = file.readline()
-                    if '\t' in first_line:
-                        sep = '\t'
-                    elif ',' in first_line:
-                        sep = ','
-                    elif ';' in first_line:
-                        sep = ';'
-                    else:
-                        raise ValueError('Invalid file format. Only CSV and TSV metadata files are supported.')
+                # Each table on its own: one badly formatted table must not drop the others.
+                try:
+                    print(f'----- Loading metadata table: {table} -----')
+                    shutil.copy(table, os.path.join(output_path, organism_name, 'metadata'))
+                    with open(table, 'r') as file:
+                        first_line = file.readline()
+                        if '\t' in first_line:
+                            sep = '\t'
+                        elif ',' in first_line:
+                            sep = ','
+                        elif ';' in first_line:
+                            sep = ';'
+                        else:
+                            raise ValueError('Invalid file format. Only CSV and TSV metadata files are supported.')
 
-                df_meta = pd.read_csv(table, header=0, sep=sep)
-                module_tables.append(df_meta)
-                logging.info(f'Metadata table {table} loaded')
-                print('----- Finished -----')
+                    df_meta = pd.read_csv(table, header=0, sep=sep)
+                    module_tables.append(df_meta)
+                    logging.info(f'Metadata table {table} loaded')
+                    print('----- Finished -----')
+                except Exception as e:
+                    record_failure(f'metadata table {table}', e)
         except Exception as e:
             record_failure('metadata analysis', e)
     else:
