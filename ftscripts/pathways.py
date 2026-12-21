@@ -507,10 +507,13 @@ def parse_mgt_results(mgt_results_dir):
         try:
             chokepoint_df = pd.read_csv(chokepoint_file, sep='\t', usecols=['Gene', 'Consumption_Chokepoint', 'Production_Chokepoint'])
             
-            # Convert boolean columns
+            # Convert boolean columns. astype(bool) would turn an empty cell (NaN)
+            # into True and mark the gene as a chokepoint, so only an explicit
+            # True counts.
             for col in ['Consumption_Chokepoint', 'Production_Chokepoint']:
                 if col in chokepoint_df.columns:
-                    chokepoint_df[col] = chokepoint_df[col].astype(bool)
+                    chokepoint_df[col] = chokepoint_df[col].map(
+                        lambda value: str(value).strip().lower() in ('true', '1'))
             
             # Create dictionaries with Gene as key and boolean values
             for _, row in chokepoint_df.iterrows():
