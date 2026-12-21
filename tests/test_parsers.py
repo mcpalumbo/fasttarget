@@ -239,8 +239,8 @@ def test_corecruncher_empty_core_is_a_valid_result(organism):
 # ------------------------------------------------------------- genetic code
 
 
-def _set_genetic_code(output_path, organism_name, table):
-    """Put a transl_table qualifier on every CDS of the organism's own GenBank file."""
+def _set_genetic_code(output_path, organism_name, table, qualifier='transl_table'):
+    """Declare a genetic code on every CDS of the organism's own GenBank file."""
     from Bio import SeqIO
 
     path = os.path.join(output_path, organism_name, 'genome', f'{organism_name}.gbk')
@@ -248,7 +248,7 @@ def _set_genetic_code(output_path, organism_name, table):
     for record in records:
         for feature in record.features:
             if feature.type == 'CDS':
-                feature.qualifiers['transl_table'] = [str(table)]
+                feature.qualifiers[qualifier] = [str(table)]
     with open(path, 'w') as handle:
         SeqIO.write(records, handle, 'genbank')
     return path
@@ -263,6 +263,52 @@ def test_the_genetic_code_is_read_from_the_organism_genbank(organism):
 
     _set_genetic_code(output_path, organism_name, 4)
     assert genome.gbk_translation_table(path) == 4
+
+
+def test_the_other_spelling_of_the_qualifier_is_read_too(organism):
+    """
+    transl_table is the INSDC name, but some genome portals write translation_table
+    and Biopython reports whichever the file used. The PA14 GenBank from
+    pseudomonas.com declares translation_table=11 on all 5894 of its CDS, so reading
+    only the INSDC name treats a file that states its code as one that states nothing.
+    """
+    output_path, organism_name = organism
+    path = _set_genetic_code(output_path, organism_name, 4, qualifier='translation_table')
+    assert genome.gbk_translation_table(path, default=None) == 4
+
+
+def test_a_genbank_without_the_qualifier_says_which_code_it_assumed(organism, capsys, monkeypatch):
+    """
+    transl_table is optional and some sources write none (the PA14 GenBank from
+    pseudomonas.com has 5894 CDS and not one). Assuming 11 is right for a bacterium,
+    but the assumption has to be in the log: when it is wrong the only symptom is
+    genes quietly missing from the core genome.
+    """
+    from ftscripts import programs
+
+    output_path, organism_name = organism
+    write_roary_inputs(output_path, organism_name, {GENES[0]: 10}, genomes=10)
+    path = os.path.join(output_path, organism_name, 'genome', f'{organism_name}.gbk')
+    assert genome.gbk_translation_table(path, default=None) is None, 'fixture declares none'
+
+    genes_csv = os.path.join(output_path, organism_name, 'conservation', 'roary_output',
+                             'results', 'gene_presence_absence.csv')
+    os.remove(genes_csv)
+    recorded = {}
+
+    def fake_run_roary(*args, **kwargs):
+        recorded.update(kwargs)
+        os.makedirs(os.path.dirname(genes_csv), exist_ok=True)
+        with open(genes_csv, 'w') as handle:
+            handle.write('Gene\n')
+
+    monkeypatch.setattr(programs, 'run_roary', fake_run_roary)
+    genome.core_genome_programs(output_path, organism_name, core_threshold=99, identity=95,
+                                cpus=1, program_list=['roary'])
+
+    assert recorded['translation_table'] == 11
+    printed = capsys.readouterr().out
+    assert 'declares transl_table' in printed and 'assuming genetic code 11' in printed
 
 
 def test_a_stray_qualifier_does_not_decide_the_genetic_code(organism):

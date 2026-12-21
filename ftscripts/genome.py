@@ -222,21 +222,32 @@ def gbk_translation_table(gbk_file, default=11):
     The most frequent value wins: a handful of CDS may carry a different qualifier
     (selenocysteine readthrough, a misannotation) without that being the genome's code.
 
+    Both spellings are read. transl_table is the INSDC name, which NCBI-annotated
+    genomes carry on every CDS; translation_table is what some genome portals write
+    instead (the PA14 file from pseudomonas.com uses it on all 5894 CDS), and
+    Biopython reports a qualifier under whatever name the file gave it.
+
+    The qualifier is optional and a file may carry neither. Pass default=None to tell
+    "the file says 11" from "the file says nothing"; what to assume is then the
+    caller's decision, and worth printing, because a wrong assumption only shows up
+    later as genes missing from the core genome.
+
     :param gbk_file: GenBank file path.
     :param default: Code to assume when no CDS declares one.
-    :return: The genetic code as an int.
+    :return: The genetic code as an int, or default.
     """
     counts = {}
     for record in SeqIO.parse(gbk_file, 'genbank'):
         for feature in record.features:
             if feature.type != 'CDS':
                 continue
-            for value in feature.qualifiers.get('transl_table', []):
-                try:
-                    table = int(str(value).strip())
-                except (TypeError, ValueError):
-                    continue
-                counts[table] = counts.get(table, 0) + 1
+            for qualifier in ('transl_table', 'translation_table'):
+                for value in feature.qualifiers.get(qualifier, []):
+                    try:
+                        table = int(str(value).strip())
+                    except (TypeError, ValueError):
+                        continue
+                    counts[table] = counts.get(table, 0) + 1
 
     if not counts:
         return default
@@ -1005,10 +1016,21 @@ def core_genome_programs(output_path, organism_name, core_threshold=99, identity
 
     if translation_table is None:
         reference_gbk = os.path.join(output_path, organism_name, 'genome', f'{organism_name}.gbk')
-        translation_table = gbk_translation_table(reference_gbk) if files.file_check(reference_gbk) else 11
-    if translation_table != 11:
-        print(f'Genetic code {translation_table}: Roary and Panaroo are told to use it '
-              f'instead of their default (11).')
+        declared = (gbk_translation_table(reference_gbk, default=None)
+                    if files.file_check(reference_gbk) else None)
+        translation_table = 11 if declared is None else declared
+        if declared is None:
+            # Said out loud: assuming the wrong code costs the genes that have an in-frame
+            # TGA, with nothing in the output to say so. Tables 1 and 11 assign the same
+            # amino acid to all 64 codons and have the same stop codons, differing only in
+            # the allowed start codons, so 11 is safe to assume for a bacterium; a
+            # Mollicute (table 4, TGA is tryptophan) is not.
+            print(f'No CDS in {reference_gbk} declares transl_table; assuming genetic code 11 '
+                  f'for Roary and Panaroo. Declare it in the GenBank file if this organism '
+                  f'uses another code (Mollicutes use 4).')
+        elif declared != 11:
+            print(f'Genetic code {declared}, read from {reference_gbk}: Roary and Panaroo '
+                  f'are told to use it instead of their default (11).')
 
     def core_parameters_for(input_dir, pattern):
         """
