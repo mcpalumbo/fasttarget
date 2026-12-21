@@ -180,7 +180,7 @@ def test_column_summaries_describe_each_kind_of_result():
 
     numbers = pd.Series([0.2, 0.5, 0.8, None])
     line = fasttarget.summarize_column('druggability_score', numbers)
-    assert '3 of 4 genes with a value' in line and 'max 0.8' in line
+    assert '3 of 4 genes with a non-zero value' in line and 'max 0.8' in line
 
     categories = pd.Series(['Cytoplasmic', 'Cytoplasmic', 'Unknown'])
     assert fasttarget.summarize_column('psortb_localization', categories) == (
@@ -189,6 +189,25 @@ def test_column_summaries_describe_each_kind_of_result():
 
     assert fasttarget.summarize_column('FS_rmsd', pd.Series([None, None])) == 'FS_rmsd: no values'
 
+
+
+def test_a_measured_zero_is_not_reported_as_a_missing_value():
+    """
+    Off-target and core-species counts are zero for most genes. Reporting those as
+    genes without a value would read as "the rest of the column is blank", which is
+    the opposite of what a run with real zeros means.
+    """
+    import fasttarget
+
+    measured_zeros = pd.Series([0, 0, 0, 7])
+    line = fasttarget.summarize_column('human_gut_offtarget_counts', measured_zeros)
+    assert '1 of 4 genes with a non-zero value' in line
+    assert 'min 0' in line and 'max 7' in line
+
+    blanks = pd.Series([None, None, None, 7])
+    blank_line = fasttarget.summarize_column('human_gut_offtarget_counts', blanks)
+    assert '1 of 4 genes with a non-zero value' in blank_line
+    assert 'min 7' in blank_line
 
 def test_long_values_are_not_dumped_into_the_summary():
     """Species name lists would otherwise take over the block."""

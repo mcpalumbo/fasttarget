@@ -1104,8 +1104,11 @@ def summarize_column(name, values):
     numeric = pd.to_numeric(present, errors='coerce').dropna()
     if len(numeric) == len(present) and not numeric.empty:
         non_zero = int((numeric != 0).sum())
+        # Non-zero, not "with a value": a measured zero is a value. Saying "with a
+        # value" here reads as "the rest are blank", which for a column of real zeros
+        # (no off-target hits, no core species) is the opposite of what it means.
         return (
-            f'{name}: {non_zero} of {len(values)} genes with a value, '
+            f'{name}: {non_zero} of {len(values)} genes with a non-zero value, '
             f'min {numeric.min():g}, median {numeric.median():g}, max {numeric.max():g}'
         )
 
