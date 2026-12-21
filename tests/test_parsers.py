@@ -277,23 +277,17 @@ def test_the_other_spelling_of_the_qualifier_is_read_too(organism):
     assert genome.gbk_translation_table(path, default=None) == 4
 
 
-def test_a_genbank_without_the_qualifier_says_which_code_it_assumed(organism, capsys, monkeypatch):
-    """
-    transl_table is optional and some sources write none (the PA14 GenBank from
-    pseudomonas.com has 5894 CDS and not one). Assuming 11 is right for a bacterium,
-    but the assumption has to be in the log: when it is wrong the only symptom is
-    genes quietly missing from the core genome.
-    """
+def _run_roary_recording_kwargs(output_path, organism_name, monkeypatch):
+    """Run the core step with Roary stubbed, and return what it was called with."""
     from ftscripts import programs
-
-    output_path, organism_name = organism
-    write_roary_inputs(output_path, organism_name, {GENES[0]: 10}, genomes=10)
-    path = os.path.join(output_path, organism_name, 'genome', f'{organism_name}.gbk')
-    assert genome.gbk_translation_table(path, default=None) is None, 'fixture declares none'
 
     genes_csv = os.path.join(output_path, organism_name, 'conservation', 'roary_output',
                              'results', 'gene_presence_absence.csv')
-    os.remove(genes_csv)
+    if os.path.exists(genes_csv):
+        os.remove(genes_csv)
+    for stale in (f'{genes_csv}.manifest.json',):
+        if os.path.exists(stale):
+            os.remove(stale)
     recorded = {}
 
     def fake_run_roary(*args, **kwargs):
@@ -305,10 +299,51 @@ def test_a_genbank_without_the_qualifier_says_which_code_it_assumed(organism, ca
     monkeypatch.setattr(programs, 'run_roary', fake_run_roary)
     genome.core_genome_programs(output_path, organism_name, core_threshold=99, identity=95,
                                 cpus=1, program_list=['roary'])
+    return recorded
+
+
+def test_a_deduced_genetic_code_says_it_was_deduced(organism, capsys, monkeypatch):
+    """
+    transl_table is optional and some sources write none (the PA14 GenBank from
+    pseudomonas.com declares its code under another name, and others declare nothing).
+    The code then comes from the annotated translations, and the log says so: which of
+    the three routes was taken is what tells the reader how much to trust the number.
+    """
+    output_path, organism_name = organism
+    write_roary_inputs(output_path, organism_name, {GENES[0]: 10}, genomes=10)
+    path = os.path.join(output_path, organism_name, 'genome', f'{organism_name}.gbk')
+    assert genome.gbk_translation_table(path, default=None) is None, 'fixture declares none'
+
+    recorded = _run_roary_recording_kwargs(output_path, organism_name, monkeypatch)
 
     assert recorded['translation_table'] == 11
     printed = capsys.readouterr().out
-    assert 'declares transl_table' in printed and 'assuming genetic code 11' in printed
+    assert 'declares no genetic code' in printed
+    assert 'annotated translations give 11' in printed
+
+
+def test_a_genome_that_can_neither_declare_nor_show_its_code_says_it_assumed(
+        organism, capsys, monkeypatch):
+    """
+    No qualifier and no translations: 11 is right for a bacterium, but when it is wrong
+    the only symptom is genes quietly missing from the core genome, so it is stated.
+    """
+    from Bio import SeqIO
+
+    output_path, organism_name = organism
+    write_roary_inputs(output_path, organism_name, {GENES[0]: 10}, genomes=10)
+    path = os.path.join(output_path, organism_name, 'genome', f'{organism_name}.gbk')
+    records = list(SeqIO.parse(path, 'genbank'))
+    for record in records:
+        for feature in record.features:
+            feature.qualifiers.pop('translation', None)
+    with open(path, 'w') as handle:
+        SeqIO.write(records, handle, 'genbank')
+
+    recorded = _run_roary_recording_kwargs(output_path, organism_name, monkeypatch)
+
+    assert recorded['translation_table'] == 11
+    assert 'neither declares a genetic code nor carries translations' in capsys.readouterr().out
 
 
 def test_a_stray_qualifier_does_not_decide_the_genetic_code(organism):

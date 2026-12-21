@@ -210,6 +210,103 @@ def gbk_locus_strain_host(gbk_file):
 
     return locus_tag_list, strain, host
 
+# Genetic codes worth considering when a GenBank file does not declare one. 1 is left
+# out on purpose: it assigns the same amino acid to all 64 codons as 11 and has the same
+# stop codons, differing only in the allowed start codons, so nothing in a set of
+# annotated translations can tell them apart. 11 is the label for both.
+BACTERIAL_GENETIC_CODES = (11, 4, 25)
+
+
+def infer_translation_table_from_annotations(gbk_file, candidates=BACTERIAL_GENETIC_CODES,
+                                             min_fraction=0.05):
+    """
+    Work out a genome's genetic code from the translations annotated on its CDS, for a
+    GenBank file that does not declare one.
+
+    Each CDS is read as nucleotides and lined up codon by codon against its own
+    /translation. A codon that table 11 calls a stop but the annotation calls an amino
+    acid is the evidence: in table 4 that is TGA read as tryptophan, in table 25 TGA
+    read as glycine. A CDS whose length does not match its translation is skipped
+    rather than guessed at (partial genes, frameshifts, selenocysteine inserts).
+
+    One such CDS proves nothing: a selenoprotein reads through TGA in a genome that is
+    otherwise table 11. The reassignment has to show up in at least min_fraction of the
+    usable CDS, which in a genome that really uses table 4 is most of them (69% of the
+    CDS of the Mycoplasma genome in this repository's test data carry an in-frame TGA).
+
+    :param gbk_file: GenBank file path.
+    :param candidates: Genetic codes to choose between.
+    :param min_fraction: Share of usable CDS that must show a reassigned stop codon
+        before a code other than 11 is accepted.
+    :return: The genetic code as an int, or None when the annotations cannot say.
+    """
+    from Bio.Data import CodonTable
+
+    tables = {}
+    for table_id in candidates:
+        try:
+            tables[table_id] = CodonTable.unambiguous_dna_by_id[table_id]
+        except KeyError:
+            continue
+    if not tables:
+        return None
+
+    eleven = CodonTable.unambiguous_dna_by_id[11]
+    observed = {}
+    usable = 0
+    with_reassigned_stop = 0
+
+    for record in SeqIO.parse(gbk_file, 'genbank'):
+        for feature in record.features:
+            if feature.type != 'CDS':
+                continue
+            translations = feature.qualifiers.get('translation', [])
+            if not translations:
+                continue
+            # A CDS that does not start in frame cannot be lined up against its protein.
+            if feature.qualifiers.get('codon_start', ['1'])[0].strip() not in ('1', ''):
+                continue
+            protein = str(translations[0]).strip().replace('*', '')
+            if not protein:
+                continue
+            nucleotides = str(feature.extract(record.seq)).upper()
+            # NCBI includes the terminal stop codon in the CDS coordinates; some sources
+            # do not. Any other length means the two do not correspond codon to codon.
+            if len(nucleotides) == 3 * len(protein) + 3:
+                nucleotides = nucleotides[:-3]
+            elif len(nucleotides) != 3 * len(protein):
+                continue
+
+            usable += 1
+            reassigned_here = False
+            for index, residue in enumerate(protein):
+                codon = nucleotides[3 * index:3 * index + 3]
+                if len(codon) != 3 or set(codon) - set('ACGT'):
+                    continue
+                observed[(codon, residue)] = observed.get((codon, residue), 0) + 1
+                if codon in eleven.stop_codons:
+                    reassigned_here = True
+            if reassigned_here:
+                with_reassigned_stop += 1
+
+    if not usable or not observed:
+        return None
+    if with_reassigned_stop < min_fraction * usable:
+        return 11
+
+    def score(table_id):
+        table = tables[table_id]
+        contradictions = sum(count for (codon, _), count in observed.items()
+                             if codon in table.stop_codons)
+        agreements = sum(count for (codon, residue), count in observed.items()
+                         if table.forward_table.get(codon) == residue)
+        # Fewest contradictions first, then most agreements; 11 and then the lower code
+        # break a tie, so the answer never depends on dict order.
+        return (contradictions, -agreements, 0 if table_id == 11 else 1, table_id)
+
+    return min(tables, key=score)
+
+
 def gbk_translation_table(gbk_file, default=11):
     """
     NCBI genetic code of a genome, read from the transl_table qualifier of its CDS.
@@ -253,6 +350,35 @@ def gbk_translation_table(gbk_file, default=11):
         return default
     # Ties broken by the lower code, so the answer does not depend on dict order.
     return min(counts, key=lambda table: (-counts[table], table))
+
+
+def genome_translation_table(gbk_file, default=11):
+    """
+    The genetic code to hand to Roary and Panaroo, and where it came from.
+
+    Three steps, in order:
+      declared - a transl_table (or translation_table) qualifier on the CDS;
+      inferred - worked out from the annotated translations, for a file that declares
+                 none but carries proteins to compare against;
+      assumed  - neither, so `default`.
+
+    The source is returned because the three are not equally trustworthy and the caller
+    says which one it used: an assumed code that is wrong costs the genes with an
+    in-frame TGA, and nothing else in the output says so.
+
+    :param gbk_file: GenBank file path.
+    :param default: Code to fall back on when the file can neither declare nor show one.
+    :return: Tuple of (genetic code as an int, 'declared' | 'inferred' | 'assumed').
+    """
+    declared = gbk_translation_table(gbk_file, default=None)
+    if declared is not None:
+        return declared, 'declared'
+
+    inferred = infer_translation_table_from_annotations(gbk_file)
+    if inferred is not None:
+        return inferred, 'inferred'
+
+    return default, 'assumed'
 
 
 def gbk_to_fasta(gbk_file, output_file_fna=None, output_file_faa=None, output_file_ffn=None):
@@ -1016,21 +1142,25 @@ def core_genome_programs(output_path, organism_name, core_threshold=99, identity
 
     if translation_table is None:
         reference_gbk = os.path.join(output_path, organism_name, 'genome', f'{organism_name}.gbk')
-        declared = (gbk_translation_table(reference_gbk, default=None)
-                    if files.file_check(reference_gbk) else None)
-        translation_table = 11 if declared is None else declared
-        if declared is None:
-            # Said out loud: assuming the wrong code costs the genes that have an in-frame
-            # TGA, with nothing in the output to say so. Tables 1 and 11 assign the same
-            # amino acid to all 64 codons and have the same stop codons, differing only in
-            # the allowed start codons, so 11 is safe to assume for a bacterium; a
-            # Mollicute (table 4, TGA is tryptophan) is not.
-            print(f'No CDS in {reference_gbk} declares transl_table; assuming genetic code 11 '
-                  f'for Roary and Panaroo. Declare it in the GenBank file if this organism '
-                  f'uses another code (Mollicutes use 4).')
-        elif declared != 11:
-            print(f'Genetic code {declared}, read from {reference_gbk}: Roary and Panaroo '
-                  f'are told to use it instead of their default (11).')
+        if files.file_check(reference_gbk):
+            translation_table, source = genome_translation_table(reference_gbk, default=11)
+        else:
+            translation_table, source = 11, 'assumed'
+        # Said out loud, all three cases: Roary and Panaroo default to 11 and silently
+        # drop every CDS that then reads as truncated, so if the code is wrong the only
+        # symptom is genes missing from the core genome.
+        if source == 'assumed':
+            print(f'{os.path.basename(reference_gbk)} neither declares a genetic code nor '
+                  f'carries translations to deduce one from: assuming {translation_table} for '
+                  f'Roary and Panaroo.')
+        elif source == 'inferred':
+            print(f'{os.path.basename(reference_gbk)} declares no genetic code; its annotated '
+                  f'translations give {translation_table}, which is what Roary and Panaroo '
+                  f'are told to use.')
+        elif translation_table != 11:
+            print(f'Genetic code {translation_table}, declared in '
+                  f'{os.path.basename(reference_gbk)}: Roary and Panaroo are told to use it '
+                  f'instead of their default (11).')
 
     def core_parameters_for(input_dir, pattern):
         """
