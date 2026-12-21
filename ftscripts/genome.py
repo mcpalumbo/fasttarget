@@ -709,6 +709,13 @@ def core_check_genomes_ncbi(output_path, organism_name):
 
     assembly_json = os.path.join(ncbi_download_data,'assembly_data_report.jsonl')
     assembly_dict = files.jsonl_to_dict(assembly_json)
+    # jsonl_to_dict returns None for a missing file; iterating over it would fail
+    # with a TypeError that does not say which file is missing.
+    if assembly_dict is None:
+        raise FileNotFoundError(
+            f'NCBI assembly report not found: {assembly_json}. '
+            f'The genome download did not complete.'
+        )
 
     required_files = ['*.gbff', '*.gff']
     all_accessions = []
@@ -717,20 +724,23 @@ def core_check_genomes_ncbi(output_path, organism_name):
     for item in assembly_dict:
         accession = item['accession']
         all_accessions.append(accession)
-        
+
         accession_dir = os.path.join(ncbi_download_data, accession)
-        
+
+        # Each accession is listed once, however many of its files are missing.
+        if not os.path.exists(accession_dir):
+            missing_files_accessions.append(accession)
+            print(f'{accession} is missing.')
+            continue
+
         for acc in required_files:
-            if os.path.exists(accession_dir):
-                files_gff = glob.glob(os.path.join(accession_dir, acc))
-                if files_gff:
-                    print(f'{acc} file found for {accession}')
-                else:
-                    missing_files_accessions.append(accession)
-                    print(f'{acc} file from {accession} is missing.')
+            files_gff = glob.glob(os.path.join(accession_dir, acc))
+            if files_gff:
+                print(f'{acc} file found for {accession}')
             else:
-                missing_files_accessions.append(accession)
-                print(f'{accession} is missing.')
+                print(f'{acc} file from {accession} is missing.')
+                if accession not in missing_files_accessions:
+                    missing_files_accessions.append(accession)
 
     if len(missing_files_accessions) == 0:
         print(f'All genomes downloaded correctly.')

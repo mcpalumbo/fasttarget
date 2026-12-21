@@ -395,7 +395,9 @@ def jsonl_to_dict(file_path):
         loaded_dicts = []
         with open(file_path, 'r') as file:
             for line in file:
-                loaded_dicts.append(json.loads(line.strip()))
+                # A blank line, such as a trailing one, is not a record.
+                if line.strip():
+                    loaded_dicts.append(json.loads(line.strip()))
     else:
         logging.error(f"The file '{file_path}' not found.")
         loaded_dicts = None
