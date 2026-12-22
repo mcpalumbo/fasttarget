@@ -612,9 +612,9 @@ def download_DEG(database_path):
     download_status = False
 
     print('Downloading DEG database.')
-    download_with_wget(url, deg_path)
+    downloaded = download_with_wget(url, deg_path)
 
-    if files.file_check(deg_path):
+    if downloaded and files.file_check(deg_path):
         print('Finished.')
     
         try: 
@@ -628,7 +628,9 @@ def download_DEG(database_path):
         except Exception as e:
             print(f"An error occurred while decompressing the DEG database: {e}")
     else:
-        os.remove(deg_path)
+        # A failed wget leaves only '<deg_path>.part', kept so a retry resumes it.
+        if os.path.exists(deg_path):
+            os.remove(deg_path)
         print(f'Failed to download DEG database from {url}.')
         print('Please check if DEG database is available at the source URL.'
               ' You can also try to download it manually and place it in the databases folder.')
@@ -993,21 +995,21 @@ def download_human_AF (database_path):
 
         if not os.path.exists(human_AF_path):       
             url_human_AF = 'https://ftp.ebi.ac.uk/pub/databases/alphafold/latest/UP000005640_9606_HUMAN_v6.tar'
-            try:
-                print('Downloading AlphaFold human database with progress bar.')
-                download_with_wget(url_human_AF, human_AF_path)
-                print('AlphaFold human database downloaded.')
-            except Exception as e:
-                print(f'Error downloading AlphaFold files: {e}')
-                # remove incomplete file if exists
-                if os.path.exists(human_AF_path):
-                    os.remove(human_AF_path)
+            print('Downloading AlphaFold human database with progress bar.')
+            if not download_with_wget(url_human_AF, human_AF_path):
+                # No ID list is written, so the next run tries the archive again;
+                # references fall back to per-protein AlphaFold downloads meanwhile.
+                logging.warning('AlphaFold human archive could not be downloaded.')
+                return []
+            print('AlphaFold human database downloaded.')
 
-            try:
-                with tarfile.open(human_AF_path, 'r') as tar:
-                    tar.extractall(path=human_structures_AF_path)
-            except Exception as e:
-                print(f'Error decompressing AlphaFold files: {e}')
+        try:
+            with tarfile.open(human_AF_path, 'r') as tar:
+                tar.extractall(path=human_structures_AF_path)
+        except Exception as e:
+            logging.warning(f'Error decompressing AlphaFold files: {e}')
+            os.remove(human_AF_path)
+            return []
 
         AF_models = []
 
@@ -1133,12 +1135,10 @@ def download_human_structures(database_path, cpus=None, index_csv=None):
     # Check if AlphaFold structures are needed and download them first
     has_af_structures = (ref_df.get("structure_type", "") == "AlphaFold").any()
     if has_af_structures:
-        af_source_dir = os.path.join(human_structures_path, 'AlphaFold_files')
-        if not os.path.isdir(af_source_dir):
-            logging.info("Downloading AlphaFold structures (needed for some references)...")
-            download_human_AF(database_path)
-        else:
-            logging.info("AlphaFold files already available.")
+        # download_human_AF reuses a completed extraction (its ID list), so a folder
+        # left by an interrupted run is finished instead of being taken as complete.
+        logging.info("Preparing AlphaFold structures (needed for some references)...")
+        download_human_AF(database_path)
 
     def download_reference(row):
         uniprot_id = row.get("uniprot_id")
@@ -1331,6 +1331,7 @@ def index_db_blast_human (database_path):
         )
     except Exception as e:
         print('Error indexing Human database:', e)
+        raise
 
 def index_db_foldseek_human_structures (database_path, container_engine='docker'):
 
@@ -1354,6 +1355,7 @@ def index_db_foldseek_human_structures (database_path, container_engine='docker'
         print('Foldseek reference database created successfully.')
     except Exception as e:
         print('Error indexing human reference structures for Foldseek:', e)
+        raise
 
 
 def index_db_blast_microbiome_protein_catalogue (database_path):
@@ -1498,6 +1500,7 @@ def index_db_blast_deg (database_path):
         )
     except Exception as e:
         print('Error indexing DEG database:', e)
+        raise
 
 
 def download_and_index_human_sequences(database_path):
@@ -1514,31 +1517,17 @@ def download_and_index_human_sequences(database_path):
     humanprot_path = os.path.join(database_path, 'human_uniprot_UP000005640.faa')
 
     if not files.file_check(humanprot_path):
-        try:
-            check = download_human_sequences(database_path)
-            print('Human proteome downloaded')
-
-            if check:
-                print('Download complete.')
-                try:
-                    index_db_blast_human(database_path)
-                    print('Human blast db created')
-                except Exception as e:
-                    print(f'Error indexing human proteome: {e}')
-            else:
-                print('Error downloading human proteome. Check the failed files.')
-
-        except Exception as e:
-            print(f'Error downloading human proteome: {e}')  
+        if not download_human_sequences(database_path):
+            raise RuntimeError('Human proteome download failed.')
+        print('Human proteome downloaded')
+        index_db_blast_human(database_path)
+        print('Human blast db created')
     else:
         print('Human proteome already exists.')
         if not files.file_check(os.path.join(database_path, 'HUMAN_DB.phr')):
             print('Indexing human proteome')
-            try:
-                index_db_blast_human(database_path)
-                print('Human blast db created')
-            except Exception as e:
-                print(f'Error indexing human proteome: {e}')
+            index_db_blast_human(database_path)
+            print('Human blast db created')
         else:
             print('Human proteome already indexed')
 
@@ -1582,20 +1571,11 @@ def download_and_index_human_structures(database_path, cpus=None, container_engi
         print('Structure index exists and no failed structures found.')
     
     if needs_download:
-        try:
-            check = download_human_structures(database_path, cpus=cpus)
-            print('Human structures downloaded')
-
-            if check:
-                print('Download complete.')
-            else:
-                print('Error downloading human structures. Check the failed files.')
-
-            index_db_foldseek_human_structures(database_path, container_engine=container_engine)
-            print('Human foldseek db created')
-            print('Human structures downloaded and indexed')
-        except Exception as e:
-            print(f'Error downloading human structures: {e}')  
+        download_human_structures(database_path, cpus=cpus)
+        print('Human structures downloaded')
+        index_db_foldseek_human_structures(database_path, container_engine=container_engine)
+        print('Human foldseek db created')
+        print('Human structures downloaded and indexed')
     else:
         print('Human structures already exist.')
 
@@ -1703,7 +1683,7 @@ def download_and_index_deg(database_path):
             index_db_blast_deg (database_path)
             print('DEG database downloaded and indexed')
         else:
-            print('Failed to download DEG database.')
+            raise RuntimeError('Failed to download DEG database.')
     else:
         print('DEG database already exists.')
         if not files.file_check(os.path.join(database_path, 'DEG_DB.phr')):
@@ -1943,13 +1923,28 @@ def download_ncbi_taxonomy(database_path):
     if not re.fullmatch(r'[0-9a-f]{32}', checksum):
         raise ValueError('Invalid NCBI taxonomy checksum')
     archive = root / 'taxdump.tar.gz'
+
+    def archive_md5():
+        digest = hashlib.md5()
+        with archive.open('rb') as handle:
+            for block in iter(lambda: handle.read(8 * 1024 * 1024), b''):
+                digest.update(block)
+        return digest.hexdigest()
+
+    # NCBI republishes taxdump often: an archive from an earlier run is stale,
+    # not corrupt, so it is downloaded again once before giving up.
+    had_archive = archive.is_file()
     _download_ligand_file(url, archive)
-    digest = hashlib.md5()
-    with archive.open('rb') as handle:
-        for block in iter(lambda: handle.read(8 * 1024 * 1024), b''):
-            digest.update(block)
-    if digest.hexdigest() != checksum:
-        raise ValueError('NCBI taxonomy checksum mismatch; remove the stale archive and retry')
+    if archive_md5() != checksum and had_archive:
+        logging.info('NCBI taxonomy archive is outdated; downloading the current release')
+        archive.unlink()
+        _download_ligand_file(url, archive)
+        # Extraction keeps files of the same size; drop the old release's tables.
+        for old_dump in root.glob('*.dmp'):
+            old_dump.unlink()
+    if archive_md5() != checksum:
+        archive.unlink()
+        raise ValueError('NCBI taxonomy checksum mismatch; the archive was removed, retry the download')
     _extract_ligand_archive(archive, root)
     for name in ('nodes.dmp', 'names.dmp', 'merged.dmp', 'delnodes.dmp'):
         if not (root / name).is_file():

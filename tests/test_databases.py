@@ -309,3 +309,125 @@ def test_a_partial_download_needing_aria2_is_not_resumed_blindly(tmp_path, monke
 
     with pytest.raises(RuntimeError, match='aria2c'):
         databases._download_ligand_file('https://example.org/x', destination)
+
+
+# ------------------------------------------------------------ NCBI taxonomy
+
+def _taxdump(path, release):
+    """Writes a taxdump-like archive whose tables carry the release name."""
+    import io
+    import tarfile
+    with tarfile.open(path, 'w:gz') as bundle:
+        for name in ('nodes.dmp', 'names.dmp', 'merged.dmp', 'delnodes.dmp'):
+            data = release.encode()
+            member = tarfile.TarInfo(name)
+            member.size = len(data)
+            bundle.addfile(member, io.BytesIO(data))
+    return hashlib.md5(path.read_bytes()).hexdigest()
+
+
+class _Md5Response:
+    def __init__(self, checksum):
+        self.text = f'{checksum}  taxdump.tar.gz\n'
+
+    def raise_for_status(self):
+        pass
+
+
+def _serve_taxdump(monkeypatch, tmp_path, release):
+    """NCBI's current release: its checksum and a download that writes it."""
+    source = tmp_path / f'served_{release}.tar.gz'
+    checksum = _taxdump(source, release)
+    downloads = []
+
+    def download(url, destination, expected_sha256=None):
+        if not destination.is_file():
+            downloads.append(url)
+            destination.write_bytes(source.read_bytes())
+        return destination
+
+    monkeypatch.setattr(databases.requests, 'get', lambda *a, **k: _Md5Response(checksum))
+    monkeypatch.setattr(databases, '_download_ligand_file', download)
+    return downloads
+
+
+def test_an_outdated_taxonomy_archive_is_replaced_by_the_current_release(tmp_path, monkeypatch):
+    """
+    NCBI republishes taxdump often, so the archive kept from an earlier run no
+    longer matches the published checksum. Rerunning the download must fetch the
+    current release instead of failing until someone deletes the file by hand.
+    """
+    root = tmp_path / 'db' / 'ncbi_taxonomy'
+    root.mkdir(parents=True)
+    _taxdump(root / 'taxdump.tar.gz', 'old')
+    (root / 'nodes.dmp').write_text('new')   # same size as the new table
+    downloads = _serve_taxdump(monkeypatch, tmp_path, 'new')
+
+    databases.download_ncbi_taxonomy(tmp_path / 'db')
+
+    assert len(downloads) == 1
+    assert (root / 'nodes.dmp').read_text() == 'new'
+    assert (root / 'metadata.json').is_file()
+
+
+def test_a_taxonomy_archive_that_never_matches_is_removed_and_refused(tmp_path, monkeypatch):
+    root = tmp_path / 'db' / 'ncbi_taxonomy'
+    source = tmp_path / 'served.tar.gz'
+    _taxdump(source, 'served')
+    monkeypatch.setattr(databases.requests, 'get', lambda *a, **k: _Md5Response('0' * 32))
+
+    def download(url, destination, expected_sha256=None):
+        destination.write_bytes(source.read_bytes())
+        return destination
+
+    monkeypatch.setattr(databases, '_download_ligand_file', download)
+
+    with pytest.raises(ValueError, match='checksum mismatch'):
+        databases.download_ncbi_taxonomy(tmp_path / 'db')
+    assert not (root / 'taxdump.tar.gz').exists()
+
+
+# ------------------------------------------------------ failed downloads
+
+def test_a_failed_deg_download_is_reported_not_crashed(tmp_path, monkeypatch):
+    """wget leaves only a .part file, so there is no archive to remove."""
+    monkeypatch.setattr(databases, 'download_with_wget', lambda url, path, **k: False)
+
+    assert databases.download_DEG(str(tmp_path)) is False
+
+
+def test_a_failed_deg_download_fails_the_database_step(tmp_path, monkeypatch):
+    monkeypatch.setattr(databases, 'download_with_wget', lambda url, path, **k: False)
+
+    with pytest.raises(RuntimeError, match='DEG'):
+        databases.download_and_index_deg(str(tmp_path))
+
+
+def test_a_failed_human_proteome_download_fails_the_database_step(tmp_path, monkeypatch):
+    """The summary must not count a missing proteome as a completed database."""
+    monkeypatch.setattr(databases, 'download_human_sequences', lambda path: False)
+
+    with pytest.raises(RuntimeError, match='Human proteome'):
+        databases.download_and_index_human_sequences(str(tmp_path))
+
+
+def test_a_failed_indexing_reaches_the_caller(tmp_path, monkeypatch):
+    def fail(**kwargs):
+        raise RuntimeError('makeblastdb failed')
+
+    monkeypatch.setattr(databases.programs, 'run_makeblastdb', fail)
+
+    with pytest.raises(RuntimeError, match='makeblastdb'):
+        databases.index_db_blast_human(str(tmp_path))
+
+
+def test_a_failed_alphafold_archive_is_not_cached_as_empty(tmp_path, monkeypatch):
+    """
+    An empty ID list would mark the archive as prepared, so later runs would
+    never try the bulk download again.
+    """
+    monkeypatch.setattr(databases, 'download_with_wget', lambda url, path, **k: False)
+
+    assert databases.download_human_AF(str(tmp_path)) == []
+    ids_file = tmp_path / 'human_structures' / 'AlphaFold_files' / 'Human_AF_ids.txt'
+    assert not ids_file.exists()
