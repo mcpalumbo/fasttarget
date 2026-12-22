@@ -126,7 +126,7 @@ To set up the conda environment for this project, follow these steps:
 This project requires the use of **container images** to run specific bioinformatics tools.
 
 - For **standalone** use: available with **Docker** or **Singularity**.
-- For **Nextflow**: available only with **Singularity**.
+- For **Nextflow**: the same, set by `container_engine` in the YAML (the Nextflow steps start the containers as the standalone pipeline does).
 
 Pull container images using the provided scripts:
 
@@ -396,7 +396,7 @@ The `config.yml` file is the **central configuration file** for this repository.
    - `offtarget.enabled`: Set to `True` to enable offtarget analysis.
    - `offtarget.human`: Set to `True` to enable human offtarget analysis.
    - `offtarget.microbiome`: Set to `True` to enable microbiome offtarget analysis.
-   - `offtarget.microbiome_threads_per_genome`: DIAMOND threads per representative genome. Standalone uses this value to calculate its worker count; each Nextflow microbiome task requests this number of CPUs. Default: `4`.
+   - `offtarget.microbiome_threads_per_genome`: DIAMOND threads per representative genome. Standalone uses this value to calculate its worker count; each Nextflow microbiome job uses it within its `microbiome_shard_cpus`. Default: `4`.
    - `offtarget.microbiome_catalogues`: Select one or more supported catalogues. Each entry requires `name`, `identity_filter`, and `coverage_filter`.
    - Catalogue filters are independent. Hits equal to or above both thresholds are retained.
    ```yaml
@@ -409,10 +409,7 @@ The `config.yml` file is the **central configuration file** for this repository.
        coverage_filter: 80
    ```
    In standalone mode, `cpus: 16` and `microbiome_threads_per_genome: 4` run up to four representative-genome searches concurrently. CPU affinity limits are respected.
-   Nextflow divides each catalogue into balanced tasks containing approximately 250 representative genomes. Configure this with `microbiome_genomes_per_job` in `nextflow/nextflow.config` or override it with `--microbiome_genomes_per_job`.
-   Nextflow runs up to five microbiome tasks concurrently. Configure `microbiome_max_forks` in `nextflow/nextflow.config` or override it with `--microbiome_max_forks`.
-   Search tasks default to 4 GB and 48 hours (`microbiome_search_memory`, `microbiome_search_time`). Per-catalogue parsing defaults to 8 GB and 24 hours (`microbiome_parse_memory`, `microbiome_parse_time`). These values can be changed in `nextflow/nextflow.config` or overridden as command-line parameters.
-   Tasks are balanced by total FASTA size and write validated per-genome TSV files directly to the persistent output directory, so retries and `-resume` only execute missing or invalid results.
+   Nextflow divides each catalogue into jobs of at most 250 representative genomes (`--microbiome_genomes_per_job`), runs up to five at the same time (`--microbiome_max_forks`), each with `--microbiome_shard_cpus` CPUs (default 8). Each job writes validated per-genome TSV files to the output directory; the catalogue step then consolidates them exactly as the standalone search does, so retries and `-resume` only search the genomes still missing.
    - `offtarget.foldseek_human`: Set to `True` to use Foldseek for structural comparison against human proteome. **Note:** Requires both `offtarget.enabled` AND `structures.enabled` to be `True`.
 
 9. **DEG Analysis:**
@@ -519,7 +516,7 @@ limits. Global RMSD and identity do not filter transfers. `download_cif` accepts
 `always`, `accepted_only` (at least one high/intermediate transfer), or `never`.
 `refresh_cache: True` forces new API downloads. With `strict_errors: True`, execution
 errors stop the pipeline after available AlphaFill outputs are saved. Missing
-AlphaFill entries remain valid results. Nextflow integration is not yet implemented.
+AlphaFill entries remain valid results. In Nextflow, AlphaFill runs after the structures step, so it reuses its UniProt mapping and pockets.
 
 ### Changing parameters on an existing output directory
 
@@ -722,15 +719,37 @@ Nextflow is not bundled with FastTarget. Install Nextflow on your system before 
 
 ## ⚡ **Running (Nextflow)**
 
-The `nextflow/` directory provides a highly-parallel implementation. Typical usage (from within `nextflow/`):
+The Nextflow pipeline gives the same results as `fasttarget.py`, faster: it runs the
+same Python steps, but as separate jobs, so independent modules run at the same time
+and the slow ones are split. It reads the same YAML; activate the `fasttarget`
+environment and launch it from the directory the YAML paths are relative to (as for
+`fasttarget.py`):
 
 ```bash
-cd nextflow
-nextflow run main.nf --config_file ../config.yml
+conda activate fasttarget
+nextflow run nextflow/main.nf --config_file config.yml -resume
 ```
 
-The Nextflow wrappers call the same Python functions in `ftscripts` and add parallelization, retry and HPC profile support. Use `-resume` to continue interrupted runs.
+On a cluster add a profile, for example `-profile slurm` (ColabFold jobs go to the GPU queue).
 
+What runs in parallel:
+
+| Work | Split into | Parameter (default) |
+|---|---|---|
+| Structure download, chains, reference check | batches of genes | `--structures_loci_per_job` (25) |
+| ColabFold | one GPU job per gene that needs a new model; genes that already have a structure never ask for a GPU | `--colabfold_cpus` (8), `--colabfold_max_forks` (3) |
+| FPocket and P2Rank | per gene batch, as soon as its ColabFold step is done | `--pockets_cpus` (2) |
+| Human and DEG BLAST | chunks of the proteome, joined in order (same output as one search) | `--blast_sequences_per_chunk` (500), `--blast_cpus` (4) |
+| Microbiome DIAMOND | shards of each catalogue's genomes | `--microbiome_genomes_per_job` (250), `--microbiome_shard_cpus` (8), `--microbiome_max_forks` (5) |
+| Metabolism, ligands (ChEMBL, BindingDB, AlphaFill), core genome (Roary, Panaroo, CoreCruncher), PSORTb, metadata | one job each, all at the same time | `cpus` in the YAML |
+
+Every job calls `python fasttarget.py --step NAME`, which runs the same function as the
+standalone pipeline (see `STEPS` in `fasttarget.py`), so a module the YAML disables does
+nothing, and a failed step is recorded and reported at the end without stopping the
+steps that do not depend on it. The final merge writes the same results table and
+exits with an error when a step failed, as `fasttarget.py` does. Use `-resume` to
+continue an interrupted run; the steps also reuse the results already in the output
+directory, as in standalone runs. Run reports are written to `<output_path>/pipeline_info/`.
 
 ## Troubleshooting and tips
 
@@ -738,7 +757,7 @@ The Nextflow wrappers call the same Python functions in `ftscripts` and add para
 ## 🛠️ **Troubleshooting and Tips**
 
 - If a module repeatedly fails, check its module log under the organism folder and the `ftscripts/logger.py` outputs.
-- For heavy I/O steps (structures/pockets) prefer Nextflow with `-profile docker`/`singularity` and tune `maxForks` in the Nextflow modules.
+- For large genomes prefer Nextflow: structures, pockets, ColabFold, BLAST and the microbiome searches are split into parallel jobs (see [Running (Nextflow)](#running-nextflow)).
 - Use `configuration.py` to catch configuration mistakes before running long jobs.
 
 
@@ -784,9 +803,8 @@ Package containing all analysis implementations called by both `fasttarget.py` a
 - `nextflow/` — HPC/cluster parallelized implementation
   - `main.nf` — main Nextflow workflow orchestration
   - `nextflow.config` — Nextflow configuration and profiles
-  - `modules/` — individual Nextflow process modules
-  - `workflows/` — workflow composition and logic
-  - `bin/` — helper scripts for Nextflow processes
+  - `modules/steps.nf` — the processes; each runs one `fasttarget.py --step`
+  - `workflows/fasttarget.nf` — which steps run in parallel, and how the work is split
 
 ### Documentation & Examples
 - `README.md` — project overview and information
@@ -797,7 +815,7 @@ Package containing all analysis implementations called by both `fasttarget.py` a
 
 Enable `ligands.enabled` and independently `ligands.chembl.enabled` and/or
 `ligands.bindingdb.enabled` in the YAML. These analyses do not require
-`structures.enabled`. Nextflow integration is pending.
+`structures.enabled`. In Nextflow each source is its own job, started as soon as the genome is ready.
 
 Prepare local inputs with the **fasttarget conda environment**:
 

@@ -19,24 +19,23 @@ def helpMessage() {
     nextflow run main.nf --config_file config.yml [options]
     
     Required arguments:
-      --config_file         Path to YAML configuration file (default: config.yml)
-    
+      --config_file         FastTarget YAML configuration (the same file fasttarget.py reads)
+
     Optional arguments:
-      --databases_path      Path to databases directory (default: ../databases)
-      --output_path         Path to output directory (default: ../organism)
-      --max_cpus            Maximum number of CPUs (default: 4)
-      --max_memory          Maximum memory (default: 8.GB)
-      
+      --databases_path      Databases directory (default: ../databases)
+      --output_path         Output directory (default: ../organism)
+      --python              Python of the fasttarget environment (default: python)
+      --structures_loci_per_job, --blast_sequences_per_chunk, --microbiome_genomes_per_job
+                            How the work is split (see nextflow.config)
+
     Profiles:
-      -profile docker       Run with Docker containers
-      -profile singularity  Run with Singularity containers
-      -profile slurm        Run on SLURM cluster
-      -profile sge          Run on SGE cluster
-      -profile pbs          Run on PBS cluster
-      
+      -profile slurm        Run on SLURM (ColabFold jobs go to the GPU queue)
+      -profile sge          Run on SGE
+      -profile pbs          Run on PBS
+
     Example:
-      nextflow run main.nf --config_file config.yml -profile slurm
-    
+      nextflow run main.nf --config_file ../config.yml -profile slurm -resume
+
     """.stripIndent()
 }
 
