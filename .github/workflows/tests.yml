@@ -26,25 +26,28 @@ jobs:
 
       - name: Install the libraries the tested modules import
         # Deliberately not requirements.yml: that pulls BLAST, DIAMOND, CD-HIT
-        # and the rest, which these tests never invoke.
+        # and the rest, which these tests never invoke. The versions are the
+        # ones requirements.yml pins, so the suite tests the environment users
+        # get rather than whatever was released last; tests/test_requirements.py
+        # fails when the two lists drift apart.
         run: |
           python -m pip install --upgrade pip
           python -m pip install \
             pytest \
-            pandas \
-            numpy \
-            biopython \
-            bcbio-gff \
-            pyyaml \
-            requests \
-            urllib3 \
-            networkx \
-            scipy \
-            tqdm \
-            xmltodict \
-            pyarrow \
-            duckdb \
-            docker
+            pandas==2.3.3 \
+            numpy==2.4.1 \
+            biopython==1.86 \
+            bcbio-gff==0.7.1 \
+            pyyaml==6.0.3 \
+            requests==2.32.5 \
+            urllib3==2.6.3 \
+            networkx==2.8 \
+            scipy==1.18.0 \
+            tqdm==4.67.1 \
+            xmltodict==1.0.2 \
+            pyarrow==25.0.0 \
+            duckdb==1.5.4 \
+            docker==7.1.0
 
       - name: Run the fast suite
         run: python -m pytest tests/ -v --durations=10

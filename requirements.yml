@@ -7,8 +7,6 @@ dependencies:
   - setuptools=80.9.0
   - requests=2.32.5
   - pandas=2.3.3
-  - pyarrow
-  - duckdb
   - numpy=2.4.1
   - matplotlib
   - plotly
@@ -35,3 +33,10 @@ dependencies:
       - docker==7.1.0
       - pathlib==1.0.1
       - beautifulsoup4==4.14.3
+      # Pinned because a new major release changes what they write: DuckDB 2
+      # marked the columns of the microbiome parquet NOT NULL. Same versions as
+      # the CI install in .github/workflows/tests.yml.
+      - duckdb==1.5.4
+      - pyarrow==25.0.0
+      # Imported by ftscripts/genome.py; it used to arrive only through sndg-bio.
+      - bcbio-gff==0.7.1
