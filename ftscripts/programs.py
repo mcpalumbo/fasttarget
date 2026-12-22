@@ -15,6 +15,8 @@ from pathlib import Path
 import shutil
 import logging
 import getpass
+import threading
+from contextlib import contextmanager
 
 def _is_singularity_like_engine(container_engine):
     """
@@ -123,12 +125,35 @@ def run_bash_command_with_retries(cmd_list, retries=3, delay=5):
     return None
 
 
-def run_bash_command(cmd_list, capture_output=True):
+_gpu = threading.local()
+
+
+@contextmanager
+def use_gpu(device):
+    """
+    Run ColabFold in this thread on one GPU of the node (CUDA_VISIBLE_DEVICES).
+
+    Lets one job on a node with several GPUs model several genes at the same
+    time, one per GPU. The setting is per thread, so concurrent threads do not
+    see each other's device.
+
+    :param device: GPU index, or None for the default devices.
+    """
+    previous = getattr(_gpu, 'device', None)
+    _gpu.device = device
+    try:
+        yield
+    finally:
+        _gpu.device = previous
+
+
+def run_bash_command(cmd_list, capture_output=True, env=None):
     """
     Run a bash command.
     
     :param cmd_list: List of command arguments [program, arg1, arg2, ...]
     :param capture_output: Whether to capture stdout/stderr
+    :param env: Environment for the command; defaults to this process's.
     """
     # A successful command and its output are detail, not progress: echoing them
     # put 4744 DIAMOND invocations and their output into one 23 MB log, which
@@ -143,7 +168,8 @@ def run_bash_command(cmd_list, capture_output=True):
             cmd_list,  # List, not string
             check=True,  # Raises CalledProcessError on failure
             capture_output=capture_output,
-            text=True
+            text=True,
+            env=env,
         )
         if result.stdout:
             logging.debug(f'STDOUT:\n{result.stdout}')
@@ -463,8 +489,10 @@ def run_colabfold_batch(input_fasta, output_dir, amber=False, gpu_relax=False):
             colabfold_command.extend(['--amber', '--num-models', '3', '--num-relax', '1'])
         if gpu_relax:
             colabfold_command.append('--use-gpu-relax')
-        
-        run_bash_command(colabfold_command)
+
+        device = getattr(_gpu, 'device', None)
+        env = None if device is None else {**os.environ, 'CUDA_VISIBLE_DEVICES': str(device)}
+        run_bash_command(colabfold_command, env=env)
     else:
         logging.error(f"Input fasta file '{input_fasta}' not found.")  
 

@@ -1434,13 +1434,14 @@ class StepContext:
     """What every step needs: the validated configuration, the paths and its CPUs."""
 
     def __init__(self, config, databases_path, output_path, cpus, sequences_per_chunk=500,
-                 genomes_per_shard=250):
+                 genomes_per_shard=250, gpus=1):
         self.config = config
         self.databases_path = databases_path
         self.output_path = output_path
         self.cpus = cpus
         self.sequences_per_chunk = sequences_per_chunk
         self.genomes_per_shard = genomes_per_shard
+        self.gpus = max(1, int(gpus or 1))
         self.organism = config.organism['name']
 
 
@@ -1480,46 +1481,119 @@ def _structures_prepare(ctx, item):
     return _blocking('structures analysis', run)
 
 
+def _in_parallel(function, loci, workers):
+    """
+    Apply function to every gene, with up to `workers` genes at a time.
+
+    A job that gets a whole node works on many genes at once instead of one after
+    another: downloads wait on the network and each pocket search runs its own
+    container. Every gene has its own folder, so the genes do not share files.
+
+    :return: The results, in the order of loci.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    workers = max(1, min(int(workers), len(loci)))
+    if workers == 1:
+        return [function(locus) for locus in loci]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(function, loci))
+
+
 def _structures_locus(ctx, item):
-    def run():
-        settings = structure_settings(ctx.config, ctx.cpus)
-        strain_map = structures.structures_strain_mapping(ctx.output_path, ctx.organism, settings)
-        changed = [locus for locus in _loci(item)
-                   if structures.structures_locus(ctx.output_path, ctx.organism, locus, settings, strain_map)]
-        print(f'Reference re-selected for {len(changed)} genes')
-        return StepResult()
-    return _blocking('structures analysis', run)
-
-
-def _structures_colabfold_plan(ctx, item):
-    """Split the genes into those needing a new ColabFold model (one GPU job each) and the rest."""
+    """
+    Download, chains and reference check for a batch of genes, then which of them
+    need a new ColabFold model (gpu.txt) and which can go on to pockets (cpu.txt).
+    """
     def run():
         settings = structure_settings(ctx.config, ctx.cpus)
         loci = _loci(item)
-        if not settings['colabfold']:
-            return StepResult(items={'gpu': [], 'cpu': loci})
+        strain_map = structures.structures_strain_mapping(ctx.output_path, ctx.organism, settings)
+        changed = _in_parallel(
+            lambda locus: structures.structures_locus(ctx.output_path, ctx.organism, locus, settings, strain_map),
+            loci, ctx.cpus)
+        print(f'Reference re-selected for {sum(changed)} genes')
         pending = [locus for locus in loci
                    if structures.colabfold_pending(ctx.output_path, ctx.organism, locus, settings)]
         return StepResult(items={'gpu': pending, 'cpu': [locus for locus in loci if locus not in pending]})
     return _blocking('structures analysis', run)
 
 
+def _colabfold_loci(ctx, loci, settings):
+    """
+    ColabFold for each gene, one gene per GPU of the job at a time.
+
+    With ctx.gpus GPUs, that many workers each take the next gene and run it on
+    their own device (programs.use_gpu).
+    """
+    if not settings['colabfold'] or not loci:
+        return
+    import queue
+    import threading
+    mapping = structures.structures_uniprot_mapping(ctx.output_path, ctx.organism)
+    todo = queue.Queue()
+    for locus in loci:
+        todo.put(locus)
+    devices = list(range(ctx.gpus)) if ctx.gpus > 1 else [None]
+    errors = []
+
+    def worker(device):
+        with programs.use_gpu(device):
+            while True:
+                try:
+                    locus = todo.get_nowait()
+                except queue.Empty:
+                    return
+                try:
+                    structures.structures_colabfold_locus(ctx.output_path, ctx.organism, locus, settings, mapping)
+                except Exception as error:
+                    errors.append(error)
+
+    threads = [threading.Thread(target=worker, args=(device,)) for device in devices[:len(loci)]]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if errors:
+        raise errors[0]
+
+
 def _structures_colabfold(ctx, item):
+    """New ColabFold models for a batch of genes: the GPU job."""
     def run():
-        settings = structure_settings(ctx.config, ctx.cpus)
-        if settings['colabfold']:
-            mapping = structures.structures_uniprot_mapping(ctx.output_path, ctx.organism)
-            for locus in _loci(item):
-                structures.structures_colabfold_locus(ctx.output_path, ctx.organism, locus, settings, mapping)
+        _colabfold_loci(ctx, _loci(item), structure_settings(ctx.config, ctx.cpus))
         return StepResult()
     return _blocking('structures analysis', run)
 
 
+def _pockets_loci(ctx, loci, settings):
+    """FPocket and P2Rank for each gene, several genes at a time with 2 P2Rank threads each."""
+    workers = max(1, ctx.cpus // 2)
+    threads = max(1, ctx.cpus // max(1, min(workers, len(loci) or 1)))
+    _in_parallel(lambda locus: structures.structures_pockets_locus(
+        ctx.output_path, ctx.organism, locus, settings, threads), loci, workers)
+
+
 def _structures_pockets(ctx, item):
+    """Pockets for genes whose ColabFold models are done."""
+    def run():
+        _pockets_loci(ctx, _loci(item), structure_settings(ctx.config, ctx.cpus))
+        return StepResult()
+    return _blocking('structures analysis', run)
+
+
+def _structures_colabfold_pockets(ctx, item):
+    """
+    For genes that need no new model: the ColabFold step (it records an existing
+    model in the summary, when there is one), then pockets, in one job.
+    """
     def run():
         settings = structure_settings(ctx.config, ctx.cpus)
-        for locus in _loci(item):
-            structures.structures_pockets_locus(ctx.output_path, ctx.organism, locus, settings, ctx.cpus)
+        loci = _loci(item)
+        if settings['colabfold']:
+            mapping = structures.structures_uniprot_mapping(ctx.output_path, ctx.organism)
+            _in_parallel(lambda locus: structures.structures_colabfold_locus(
+                ctx.output_path, ctx.organism, locus, settings, mapping), loci, ctx.cpus)
+        _pockets_loci(ctx, loci, settings)
         return StepResult()
     return _blocking('structures analysis', run)
 
@@ -1680,9 +1754,9 @@ STEPS = {
     'metabolism_eggnog': lambda ctx, item: StepResult(metabolism_eggnog_step(ctx.config, ctx.output_path)),
     'structures_prepare': _structures_prepare,
     'structures_locus': _structures_locus,
-    'structures_colabfold_plan': _structures_colabfold_plan,
     'structures_colabfold': _structures_colabfold,
     'structures_pockets': _structures_pockets,
+    'structures_colabfold_pockets': _structures_colabfold_pockets,
     'structures': _structures,
     'alphafill': lambda ctx, item: StepResult(alphafill_step(ctx.config, ctx.output_path, ctx.cpus)),
     'chembl': lambda ctx, item: StepResult(ligand_source_step(ctx.config, 'chembl', ctx.output_path, ctx.cpus, ctx.databases_path)),
@@ -1838,6 +1912,8 @@ def cli(argv=None):
                        help='Proteins per BLAST chunk (blast_split).')
     steps.add_argument('--genomes_per_shard', type=int, default=250,
                        help='Microbiome genomes per search shard (microbiome_plan).')
+    steps.add_argument('--gpus', type=int, default=1,
+                       help='GPUs of the job: ColabFold models that many genes at a time, one per GPU.')
 
     args = parser.parse_args(argv)
 
@@ -1871,7 +1947,8 @@ def cli(argv=None):
     if args.step != 'genome' and os.path.isdir(organism_dir):
         files.enable_hash_cache(os.path.join(organism_dir, '.sha256_cache.json'))
     ctx = StepContext(config, args.databases_path, args.output_path, cpus,
-                      sequences_per_chunk=args.sequences_per_chunk, genomes_per_shard=args.genomes_per_shard)
+                      sequences_per_chunk=args.sequences_per_chunk, genomes_per_shard=args.genomes_per_shard,
+                      gpus=args.gpus)
     # A step reports its failures in its status file and exits 0, so the steps
     # that do not depend on it still run, as in main(); the merge exits 1.
     run_step(ctx, args.step, args.item, after, tables_dir)

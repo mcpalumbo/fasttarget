@@ -291,13 +291,85 @@ def test_without_colabfold_no_gene_is_pending(tmp_path):
                                             structures.structure_settings(287, None, cpus=1))
 
 
-def test_the_colabfold_plan_splits_gpu_and_cpu_genes(organism, monkeypatch):
+def test_a_gene_batch_says_which_genes_need_a_gpu(organism, monkeypatch):
+    done = []
+    monkeypatch.setattr(structures, 'structures_strain_mapping', lambda *args: {})
+    monkeypatch.setattr(structures, 'structures_locus', lambda output, name, locus, *rest: done.append(locus) or False)
     monkeypatch.setattr(structures, 'colabfold_pending', lambda output, organism_name, locus, settings: locus == 'SYN_0002')
     ctx = _ctx(organism, structures={'enabled': True}, colabfold={'enabled': True})
 
-    items = fasttarget._structures_colabfold_plan(ctx, 'SYN_0001,SYN_0002,SYN_0003').items
+    items = fasttarget._structures_locus(ctx, 'SYN_0001,SYN_0002,SYN_0003').items
 
+    assert sorted(done) == ['SYN_0001', 'SYN_0002', 'SYN_0003']
     assert items == {'gpu': ['SYN_0002'], 'cpu': ['SYN_0001', 'SYN_0003']}
+
+
+def test_the_genes_of_a_job_run_at_the_same_time_and_keep_their_order():
+    import threading
+    import time
+    running, most = [0], [0]
+    lock = threading.Lock()
+
+    def work(locus):
+        with lock:
+            running[0] += 1
+            most[0] = max(most[0], running[0])
+        time.sleep(0.05)
+        with lock:
+            running[0] -= 1
+        return locus.lower()
+
+    assert fasttarget._in_parallel(work, ['A', 'B', 'C', 'D'], 3) == ['a', 'b', 'c', 'd']
+    assert most[0] == 3
+
+
+def test_each_gpu_of_the_job_models_one_gene_at_a_time(organism, monkeypatch):
+    import threading
+    import time
+    seen = []
+    monkeypatch.setattr(structures, 'structures_uniprot_mapping', lambda *args: {})
+
+    def colabfold(output, name, locus, settings, mapping):
+        seen.append((locus, programs._gpu.device))
+        time.sleep(0.02)
+    monkeypatch.setattr(structures, 'structures_colabfold_locus', colabfold)
+    ctx = _ctx(organism, structures={'enabled': True}, colabfold={'enabled': True})
+    ctx.gpus = 2
+
+    fasttarget._colabfold_loci(ctx, ['SYN_0001', 'SYN_0002', 'SYN_0003', 'SYN_0004'],
+                               fasttarget.structure_settings(ctx.config, 2))
+
+    assert sorted(locus for locus, _ in seen) == ['SYN_0001', 'SYN_0002', 'SYN_0003', 'SYN_0004']
+    assert {device for _, device in seen} == {0, 1}
+
+
+def test_colabfold_sees_only_its_gpu(tmp_path, monkeypatch):
+    fasta = tmp_path / 'gene.fasta'
+    fasta.write_text('>SYN_0001\nMKV\n')
+    environments = []
+    monkeypatch.setattr(programs, 'run_bash_command', lambda command, env=None: environments.append(env))
+
+    with programs.use_gpu(1):
+        programs.run_colabfold_batch(str(fasta), str(tmp_path / 'out'))
+    programs.run_colabfold_batch(str(fasta), str(tmp_path / 'out'))
+
+    assert environments[0]['CUDA_VISIBLE_DEVICES'] == '1'
+    assert environments[1] is None
+
+
+def test_genes_without_a_gpu_job_get_summary_and_pockets_in_one_step(organism, monkeypatch):
+    calls = []
+    monkeypatch.setattr(structures, 'structures_uniprot_mapping', lambda *args: {})
+    monkeypatch.setattr(structures, 'structures_colabfold_locus',
+                        lambda output, name, locus, *rest: calls.append(('colabfold', locus)))
+    monkeypatch.setattr(structures, 'structures_pockets_locus',
+                        lambda output, name, locus, settings, cpus: calls.append(('pockets', locus)))
+    ctx = _ctx(organism, structures={'enabled': True}, colabfold={'enabled': True})
+
+    fasttarget._structures_colabfold_pockets(ctx, 'SYN_0001,SYN_0003')
+
+    assert [step for step, _ in calls] == ['colabfold', 'colabfold', 'pockets', 'pockets']
+    assert fasttarget.failed_steps() == []
 
 
 def test_the_structure_steps_use_the_options_of_the_standalone_stage(organism, monkeypatch):
@@ -435,3 +507,32 @@ def test_the_structure_ids_are_written_in_the_same_order_every_run():
     assert structures._structure_ids_text(None) is None
     assert structures._structure_ids_text(float('nan')) is None
     assert structures._structure_ids_text(set()) is None
+
+
+def test_the_fpocket_pool_does_not_fork_from_the_threads_of_a_job(tmp_path, monkeypatch):
+    """A job runs several genes in threads; fork there can deadlock the children."""
+    contexts = []
+
+    class Pool:
+        def __init__(self, max_workers=None, mp_context=None):
+            contexts.append(mp_context.get_start_method() if mp_context else 'fork')
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def submit(self, function, *args):
+            from concurrent.futures import Future
+            future = Future()
+            future.set_result(None)
+            return future
+    monkeypatch.setattr(structures, 'ProcessPoolExecutor', Pool)
+    monkeypatch.setattr(structures, 'select_structures_for_pockets',
+                        lambda *args, **kwargs: ([str(tmp_path / 'PDB_1abc.pdb')],))
+    (tmp_path / 'locus').mkdir()
+
+    structures.pockets_finder_for_locus(str(tmp_path / 'locus'), full_mode=True)
+
+    assert contexts and 'fork' not in contexts

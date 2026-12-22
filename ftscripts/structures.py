@@ -4418,7 +4418,11 @@ def pockets_finder_for_locus(locus_dir, container_engine='docker', full_mode=Fal
             else:
                 logging.info(f"Running Fpocket on {len(selected_structures_path)} structures in {locus_dir}")
 
-                with ProcessPoolExecutor() as executor:
+                # forkserver, not fork: the Nextflow steps run several genes in
+                # threads, and a process forked while another thread holds a
+                # lock (logging, I/O) can wait on it forever.
+                with ProcessPoolExecutor(max_workers=min(len(selected_structures_path), multiprocessing.cpu_count()),
+                                         mp_context=multiprocessing.get_context('forkserver')) as executor:
                     futures = []
                     for pdb_file in selected_structures_path:
                         pdb_parent_dir = os.path.dirname(pdb_file)
