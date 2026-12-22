@@ -5485,9 +5485,11 @@ def final_structure_table(output_path, organism_name, full_mode=False, colabfold
         # a number. Only the ids: astype on the whole column turned a gene with no
         # structure into the literal string 'None', and this table is merged into the
         # results, where 'None' reads as a structure rather than as a gene without one.
+        # A set prints its ids in an order that changes from one process to the
+        # next (string hashing is randomised), so the same run gave a different
+        # table each time; the ids are written sorted, in the same set notation.
         if 'structure' in final_df.columns:
-            final_df['structure'] = final_df['structure'].map(
-                lambda value: None if value is None or pd.isna(value) else str(value))
+            final_df['structure'] = final_df['structure'].map(_structure_ids_text)
         final_df.to_csv(final_table_file, sep='\t', index=False)
         print(f'\nFinal structure summary table saved to {final_table_file}')
         print(f'  Total genes: {len(final_df)}')
@@ -5605,17 +5607,358 @@ def _check_structure_pipeline_parameters(output_path, organism_name, structure_d
     )
 
 
+def _structure_ids_text(value):
+    """Structure ids of a gene as text: a set in sorted order, None when there is none."""
+    if isinstance(value, (set, frozenset)):
+        return '{' + ', '.join(repr(item) for item in sorted(value, key=str)) + '}' if value else None
+    if value is None or pd.isna(value):
+        return None
+    return str(value)
+
+
+def structure_settings(specie_taxid, strain_taxid, cpus=None, resolution_cutoff=3.5, coverage_cutoff=40.0,
+                       container_engine='docker', full_mode=False, amber_option=False, gpu_option=False,
+                       colabfold=False, colabfold_all_models=False, uniparc_fallback=False):
+    """
+    Collect the options of the structure stage in one dictionary.
+
+    The stage is split into steps (structures_prepare, structures_locus,
+    structures_colabfold_locus, structures_pockets_locus, structures_finish) so
+    the Nextflow pipeline can run the per-locus steps in parallel. Every step
+    receives this same dictionary, which is what keeps the two entry points from
+    running the stage with different options.
+
+    :return: Dictionary of the stage options.
+    """
+    return {
+        'specie_taxid': specie_taxid,
+        'strain_taxid': strain_taxid,
+        'cpus': cpus or multiprocessing.cpu_count(),
+        'resolution_cutoff': resolution_cutoff,
+        'coverage_cutoff': coverage_cutoff,
+        'container_engine': container_engine,
+        'full_mode': bool(full_mode),
+        'amber_option': bool(amber_option),
+        'gpu_option': bool(gpu_option),
+        'colabfold': bool(colabfold),
+        'colabfold_all_models': bool(colabfold_all_models),
+        'uniparc_fallback': bool(uniparc_fallback),
+    }
+
+
+def _structure_pipeline_parameters(settings):
+    """The options a finished structure table depends on, as recorded in its manifest."""
+    # Every option below changes what the summary contains, so the pipeline is
+    # gated on them and not on the summary existing. Enabling uniparc_fallback over
+    # an existing output directory would otherwise reuse a table built without it,
+    # with nothing to say so. The intermediate files have to be cleared by hand,
+    # which is what _check_structure_pipeline_parameters explains.
+    return {
+        # The taxids select the UniProt proteome and order the mapping tiers, so a
+        # corrected strain taxid has to invalidate the mapping built with the old one.
+        'specie_taxid': settings['specie_taxid'],
+        'strain_taxid': settings['strain_taxid'],
+        'full_mode': settings['full_mode'],
+        'uniparc_fallback': settings['uniparc_fallback'],
+        'colabfold': settings['colabfold'],
+        'colabfold_all_models': settings['colabfold_all_models'],
+        'amber_option': settings['amber_option'],
+        'gpu_option': settings['gpu_option'],
+        'resolution_cutoff': settings['resolution_cutoff'],
+        'coverage_cutoff': settings['coverage_cutoff'],
+        # PDB references are checked against the residues resolved in the file,
+        # not the residue range UniProt lists (validate_reference_structures).
+        'reference_coverage': 'observed_residues',
+    }
+
+
+def _final_structure_table_path(output_path, organism_name):
+    return os.path.join(output_path, organism_name, 'structures', f'{organism_name}_final_structure_summary.tsv')
+
+
+def structures_prepare(output_path, organism_name, settings):
+    """
+    Stage 1 of the structure pipeline and the per-gene tables of stage 2.
+
+    Maps the genes to UniProt, then creates the per-gene folders and structure
+    summaries. Nothing is done when the final structure table already exists for
+    the same options: structures_finish then reuses or refreshes it.
+
+    :return: Locus tags that still need structure_locus, colabfold and pockets,
+        in genome order; empty when the final table already exists.
+    """
+    structure_dir = os.path.join(output_path, organism_name, 'structures')
+    final_table_path = _final_structure_table_path(output_path, organism_name)
+    _check_structure_pipeline_parameters(output_path, organism_name, structure_dir, final_table_path,
+                                         _structure_pipeline_parameters(settings))
+    if files.file_check(final_table_path):
+        return []
+
+    specie_taxid, strain_taxid = settings['specie_taxid'], settings['strain_taxid']
+    try:
+        print(f'\n[1.1] Downloading UniProt species data (TaxID: {specie_taxid})...')
+        download_species_uniprot_data(output_path, organism_name, specie_taxid)
+
+        print(f'\n[1.2] Parsing UniProt data into FASTA files...')
+        uniprot_dir = os.path.join(output_path, organism_name, 'structures', 'uniprot_files')
+        uniprot_file = os.path.join(uniprot_dir, f"uniprot_specie_taxid_{specie_taxid}_data.tsv")
+        parse_uniprot_species_data(uniprot_file, specie_taxid, strain_taxid)
+
+        print(f'\n[1.3] Clustering species proteome with CD-HIT...')
+        cluster_uniprot_specie(output_path, organism_name, specie_taxid)
+
+        print(f'\n[1.4] Creating BLAST databases...')
+        create_uniprot_blast_db(output_path, organism_name, specie_taxid, strain_taxid)
+
+        print(f'\n[1.5] Running BLAST searches against UniProt databases...')
+        uniprot_proteome_blast(output_path, organism_name, specie_taxid, strain_taxid, cpus=settings['cpus'])
+
+        print(f'\n[1.6] Mapping organism genes to UniProt IDs...')
+        mapping_dict = uniprot_proteome_mapping(output_path, organism_name, specie_taxid, strain_taxid,
+                                                uniparc_fallback=settings['uniparc_fallback'])
+        print(f'    ✓ Mapped {len(mapping_dict)} genes to UniProt IDs')
+    except Exception as e:
+        logging.exception(f'\n    ✗ ERROR in Stage 1: {e}')
+        raise
+
+    print(f'\n{"─"*80}')
+    print(f'STAGE 2: STRUCTURE DOWNLOAD AND ORGANIZATION')
+    print(f'{"─"*80}')
+    try:
+        print(f'\n[2.1] Creating directory structure for each gene...')
+        create_subfolder_structures(output_path, organism_name)
+
+        print(f'\n[2.2] Generating structure summary tables...')
+        create_summary_structure_file(output_path, organism_name, resolution_cutoff=settings['resolution_cutoff'],
+                                      coverage_cutoff=settings['coverage_cutoff'], strain_taxid=strain_taxid)
+    except Exception as e:
+        logging.exception(f'\n    ✗ ERROR in Stage 2: {e}')
+        raise
+    return list(metadata.ref_gbk_locus(output_path, organism_name))
+
+
+def structures_strain_mapping(output_path, organism_name, settings):
+    """The strain accession of each gene, used to validate its reference structure."""
+    strain_taxid = settings['strain_taxid']
+    return strain_accession_mapping(output_path, organism_name, strain_taxid) if strain_taxid else {}
+
+
+def structures_locus(output_path, organism_name, locus_tag, settings, strain_map=None):
+    """
+    Stage 2 for one gene: download its structures, extract the chains and check
+    the reference against the residues the file resolves.
+
+    A failure is logged and leaves the gene without structures, as when the
+    stage ran over every gene in one loop.
+
+    :param strain_map: Result of structures_strain_mapping, computed once per batch.
+    :return: True if the reference structure was re-selected.
+    """
+    structure_dir = os.path.join(output_path, organism_name, 'structures')
+    try:
+        download_single_structure(structure_dir, locus_tag)
+    except Exception as e:
+        logging.error(f"Error downloading structures for {locus_tag}: {e}")
+    locus_dir = os.path.join(structure_dir, locus_tag)
+    if not os.path.isdir(locus_dir):
+        return False
+    try:
+        if settings['full_mode']:
+            get_chain_all_pdbs_for_locus(locus_tag, locus_dir)
+        else:
+            get_chain_reference_structure_for_locus(locus_tag, locus_dir)
+    except Exception as e:
+        logging.error(f"Error extracting chains for {locus_tag}: {e}")
+    if strain_map is None:
+        strain_map = structures_strain_mapping(output_path, organism_name, settings)
+    try:
+        return bool(validate_reference_structure_for_locus(
+            locus_tag, locus_dir, settings['resolution_cutoff'], settings['coverage_cutoff'],
+            strain_accession=strain_map.get(locus_tag)))
+    except Exception as e:
+        logging.exception(f'Error validating the reference structure of {locus_tag}: {e}')
+        return False
+
+
+def structures_uniprot_mapping(output_path, organism_name):
+    """The UniProt mapping the ColabFold steps record in the structure summaries."""
+    proteome_ids_file = os.path.join(output_path, organism_name, 'structures', 'uniprot_files',
+                                     f'uniprot_{organism_name}_id_mapping.json')
+    if files.file_check(proteome_ids_file):
+        return files.json_to_dict(proteome_ids_file)
+    logging.warning(f"UniProt ID mapping file not found: {proteome_ids_file}")
+    return {}
+
+
+def colabfold_pending(output_path, organism_name, locus_tag, settings):
+    """
+    Whether structures_colabfold_locus would run ColabFold itself for this gene.
+
+    Lets the Nextflow pipeline ask for a GPU only for the genes that need a new
+    model. Mirrors the checks in generate_colabfold_missing_single and
+    generate_colabfold_all_single; tests compare the two.
+
+    :return: True when a model has to be predicted.
+    """
+    if not settings['colabfold']:
+        return False
+    locus_dir = os.path.join(output_path, organism_name, 'structures', locus_tag)
+    if not os.path.exists(locus_dir):
+        return False
+    suffix = 'relaxed1' if settings['amber_option'] else 'unrelaxed1'
+    if files.file_check(os.path.join(locus_dir, f'CB_{locus_tag}_{suffix}.pdb')):
+        return False
+    if os.path.exists(os.path.join(locus_dir, 'colabfold_models', f'{locus_tag}.done.txt')):
+        return False
+    if settings['colabfold_all_models']:
+        return True
+    existing = (glob.glob(os.path.join(locus_dir, "**", "PDB_*.pdb"), recursive=True) +
+                glob.glob(os.path.join(locus_dir, "**", "PDB_*.cif"), recursive=True) +
+                glob.glob(os.path.join(locus_dir, "**", "AF_*.pdb"), recursive=True))
+    if existing:
+        return False
+    return not find_structures_for_locus(locus_dir, colabfold=False, colabfold_all_models=False)
+
+
+def structures_colabfold_locus(output_path, organism_name, locus_tag, settings, map_results=None):
+    """
+    Stage 2.5 for one gene: the ColabFold model, when ColabFold is enabled.
+
+    :param map_results: Result of structures_uniprot_mapping, read once per batch.
+    """
+    if not settings['colabfold']:
+        return
+    structures_dir = os.path.join(output_path, organism_name, 'structures')
+    if map_results is None:
+        map_results = structures_uniprot_mapping(output_path, organism_name)
+    single = generate_colabfold_all_single if settings['colabfold_all_models'] else generate_colabfold_missing_single
+    try:
+        single(locus_tag, output_path, organism_name, structures_dir, map_results,
+               settings['amber_option'], settings['gpu_option'])
+    except Exception as e:
+        logging.error(f"Error occurred while running ColabFold for {locus_tag}: {e}")
+
+
+def structures_pockets_locus(output_path, organism_name, locus_tag, settings, cpus=None):
+    """Stage 3 for one gene: FPocket, then P2Rank, on its selected structures."""
+    locus_dir = os.path.join(output_path, organism_name, 'structures', locus_tag)
+    if not os.path.exists(locus_dir):
+        print(f"Locus directory '{locus_dir}' does not exist, skipping.")
+        return
+    options = dict(container_engine=settings['container_engine'], full_mode=settings['full_mode'],
+                   colabfold=settings['colabfold'], colabfold_all_models=settings['colabfold_all_models'],
+                   resolution_cutoff=settings['resolution_cutoff'], coverage_cutoff=settings['coverage_cutoff'])
+    pockets_finder_for_locus(locus_dir, **options)
+    p2rank_finder_for_locus(locus_dir, cpus or settings['cpus'], **options)
+
+
+def structures_finish(output_path, organism_name, settings):
+    """
+    Merge the per-gene results into the final structure table, or reuse it.
+
+    After structures_prepare returned genes and every per-gene step ran, the table
+    is built. When it already existed, it is reused, refreshed from the existing
+    pocket results, or rebuilt for re-selected references.
+
+    :return: DataFrame with the final structure summary table.
+    """
+    structure_dir = os.path.join(output_path, organism_name, 'structures')
+    final_table_path = _final_structure_table_path(output_path, organism_name)
+    pipeline_parameters = _structure_pipeline_parameters(settings)
+    tables = dict(full_mode=settings['full_mode'], colabfold=settings['colabfold'],
+                  colabfold_all_models=settings['colabfold_all_models'])
+
+    if not files.file_check(final_table_path):
+        try:
+            print(f'\n[3.3] Merging structure and pocket data...')
+            merged_data = merge_structure_data(output_path, organism_name, **tables)
+            print(f'    ✓ Processed {len(merged_data)} genes')
+
+            print(f'\n[3.4] Creating final summary table...')
+            final_df = final_structure_table(output_path, organism_name, **tables)
+        except Exception as e:
+            logging.exception(f'\n    ✗ ERROR in Stage 3: {e}')
+            raise
+
+        print(f'\n{"─"*80}')
+        print(f'STAGE 4: GENERATING STRUCTURE ANALYSIS REPORT')
+        print(f'{"─"*80}')
+        try:
+            generate_structure_report(output_path, organism_name)
+        except Exception as e:
+            logging.exception(f'\n    ✗ ERROR in Stage 4 (Report generation): {e}')
+            # Don't raise - report generation is non-critical
+
+        print(f'\n{"="*80}')
+        print(f'Pipeline finished')
+        print(f'{"="*80}')
+
+        files.write_manifest(final_table_path, pipeline_parameters, extra={'genes': len(final_df)})
+
+        print(f'\nResults saved to: {final_table_path}')
+        print(f'Structure data: {os.path.join(structure_dir, f"{organism_name}_structure_data.json")}')
+
+    elif not final_structure_table_current(final_table_path):
+        # Built before pocket pLDDT existed: the pocket runs are reused, only the
+        # parsed pockets, the merged data and the table are rebuilt.
+        print(f'{final_table_path} predates the pocket pLDDT filter; rebuilding it from the existing pocket results.')
+        merge_structure_data(output_path, organism_name, **tables)
+        final_df = final_structure_table(output_path, organism_name, **tables)
+        files.write_manifest(final_table_path, pipeline_parameters, extra={'genes': len(final_df)})
+        try:
+            generate_structure_report(output_path, organism_name)
+        except Exception as e:
+            logging.exception(f'Error generating report: {e}')
+
+    elif not settings['full_mode'] and _revalidate_references(
+            output_path, organism_name, settings['cpus'], settings['container_engine'], settings['colabfold'],
+            settings['colabfold_all_models'], settings['resolution_cutoff'], settings['coverage_cutoff'],
+            settings['strain_taxid']):
+        # A reference failed a check added after the table was built (e.g. a chimeric
+        # PDB): pockets were run for the new references only; rebuild the table.
+        # Both files are reused whenever they exist, so they must go first or the
+        # former references would stay in the table.
+        for stale in (os.path.join(structure_dir, f'{organism_name}_structure_data.json'), final_table_path):
+            if os.path.isfile(stale):
+                os.remove(stale)
+        merge_structure_data(output_path, organism_name, **tables)
+        final_df = final_structure_table(output_path, organism_name, **tables)
+        files.write_manifest(final_table_path, pipeline_parameters, extra={'genes': len(final_df)})
+        try:
+            generate_structure_report(output_path, organism_name)
+        except Exception as e:
+            logging.exception(f'Error generating report: {e}')
+
+    else:
+        print(f'Final structure summary table already exists at {final_table_path}, loading existing data.')
+        # Keep "NA" as string (valid chain name) instead of treating it as NaN
+        final_df = pd.read_csv(final_table_path, sep='\t', dtype={'structure': str}, keep_default_na=False, na_values=['', '#N/A', '#N/A N/A', '#NA', '-1.#IND', '-1.#QNAN', '-NaN', '-nan', '1.#IND', '1.#QNAN', '<NA>', 'N/A', 'NULL', 'NaN', 'n/a', 'nan', 'null'])
+
+        # Generate report even if table already exists
+        try:
+            print(f'\nGenerating structure analysis report...')
+            generate_structure_report(output_path, organism_name)
+        except Exception as e:
+            logging.exception(f'Error generating report: {e}')
+
+    return final_df
+
+
 def pipeline_structures(output_path, organism_name, specie_taxid, strain_taxid, cpus=multiprocessing.cpu_count(), resolution_cutoff = 3.5, coverage_cutoff=40.0, container_engine='docker', full_mode=False, amber_option=False, gpu_option=False, colabfold=False, colabfold_all_models=False, uniparc_fallback=False):
     """
     Complete pipeline to obtain and process structures for drug target identification.
-    
+
     This pipeline:
     1. Downloads and processes UniProt proteome data
     2. Maps organism genes to UniProt IDs via BLAST
     3. Downloads PDB and AlphaFold structures
     4. Runs FPocket and P2Rank for druggable pocket detection
     5. Generates final summary tables
-    
+
+    It runs the same steps the Nextflow pipeline runs in parallel, one gene after
+    another: structures_prepare, then structures_locus, structures_colabfold_locus
+    and structures_pockets_locus for each gene, then structures_finish.
+
     :param output_path: Path to the output directory.
     :param organism_name: Name of organism.
     :param specie_taxid: Species-level NCBI Taxonomy ID (e.g., 287 for P. aeruginosa).
@@ -5634,217 +5977,48 @@ def pipeline_structures(output_path, organism_name, specie_taxid, strain_taxid, 
         sequence (default: False).
     :return: DataFrame with final structure summary table.
     """
-    
+    settings = structure_settings(specie_taxid, strain_taxid, cpus=cpus, resolution_cutoff=resolution_cutoff,
+                                  coverage_cutoff=coverage_cutoff, container_engine=container_engine,
+                                  full_mode=full_mode, amber_option=amber_option, gpu_option=gpu_option,
+                                  colabfold=colabfold, colabfold_all_models=colabfold_all_models,
+                                  uniparc_fallback=uniparc_fallback)
+
     print(f'\n{"="*80}')
     print(f'FASTTARGET STRUCTURE ANALYSIS PIPELINE')
     print(f'Organism: {organism_name}')
     print(f'Species TaxID: {specie_taxid} | Strain TaxID: {strain_taxid}')
     print(f'Using {cpus} CPU cores')
     print(f'{"="*80}\n')
-    
-    # ========== STAGE 1: UniProt Proteome Acquisition ==========
+
     print(f'\n{"─"*80}')
     print(f'STAGE 1: UNIPROT PROTEOME ACQUISITION AND MAPPING')
     print(f'{"─"*80}')
+    loci = structures_prepare(output_path, organism_name, settings)
 
-    structure_dir = os.path.join(output_path, organism_name, 'structures')
-    final_table_path = os.path.join(structure_dir, f'{organism_name}_final_structure_summary.tsv')
+    if loci:
+        print(f'\n[2.3] Downloading structures, extracting chains and checking references...')
+        strain_map = structures_strain_mapping(output_path, organism_name, settings)
+        changed = [locus_tag for locus_tag in tqdm(loci, desc='Locus tags')
+                   if structures_locus(output_path, organism_name, locus_tag, settings, strain_map)]
+        print(f'    ✓ Reference re-selected for {len(changed)} genes')
 
-    # Every option below changes what the summary contains, so the pipeline is
-    # gated on them and not on the summary existing. Enabling uniparc_fallback over
-    # an existing output directory would otherwise reuse a table built without it,
-    # with nothing to say so. The intermediate files have to be cleared by hand,
-    # which is what the message below explains.
-    pipeline_parameters = {
-        # The taxids select the UniProt proteome and order the mapping tiers, so a
-        # corrected strain taxid has to invalidate the mapping built with the old one.
-        'specie_taxid': specie_taxid,
-        'strain_taxid': strain_taxid,
-        'full_mode': bool(full_mode),
-        'uniparc_fallback': bool(uniparc_fallback),
-        'colabfold': bool(colabfold),
-        'colabfold_all_models': bool(colabfold_all_models),
-        'amber_option': bool(amber_option),
-        'gpu_option': bool(gpu_option),
-        'resolution_cutoff': resolution_cutoff,
-        'coverage_cutoff': coverage_cutoff,
-        # PDB references are checked against the residues resolved in the file,
-        # not the residue range UniProt lists (validate_reference_structures).
-        'reference_coverage': 'observed_residues',
-    }
-    _check_structure_pipeline_parameters(output_path, organism_name, structure_dir, final_table_path, pipeline_parameters)
-
-    if not files.file_check(final_table_path):
-
-        try:
-            print(f'\n[1.1] Downloading UniProt species data (TaxID: {specie_taxid})...')
-            download_species_uniprot_data(output_path, organism_name, specie_taxid)
-            
-            print(f'\n[1.2] Parsing UniProt data into FASTA files...')
-            uniprot_dir = os.path.join(output_path, organism_name, 'structures', 'uniprot_files')
-            uniprot_file = os.path.join(uniprot_dir, f"uniprot_specie_taxid_{specie_taxid}_data.tsv")
-            parse_uniprot_species_data(uniprot_file, specie_taxid, strain_taxid)
-            
-            print(f'\n[1.3] Clustering species proteome with CD-HIT...')
-            cluster_uniprot_specie(output_path, organism_name, specie_taxid)
-            
-            print(f'\n[1.4] Creating BLAST databases...')
-            create_uniprot_blast_db(output_path, organism_name, specie_taxid, strain_taxid)
-            
-            print(f'\n[1.5] Running BLAST searches against UniProt databases...')
-            uniprot_proteome_blast(output_path, organism_name, specie_taxid, strain_taxid, cpus=cpus)
-            
-            print(f'\n[1.6] Mapping organism genes to UniProt IDs...')
-            mapping_dict = uniprot_proteome_mapping(output_path, organism_name, specie_taxid, strain_taxid, uniparc_fallback=uniparc_fallback)
-            print(f'    ✓ Mapped {len(mapping_dict)} genes to UniProt IDs')
-            
-        except Exception as e:
-            logging.exception(f'\n    ✗ ERROR in Stage 1: {e}')
-            raise
-        
-        # ========== STAGE 2: Structure Acquisition ==========
-        print(f'\n{"─"*80}')
-        print(f'STAGE 2: STRUCTURE DOWNLOAD AND ORGANIZATION')
-        print(f'{"─"*80}')
-        
-        try:
-            print(f'\n[2.1] Creating directory structure for each gene...')
-            create_subfolder_structures(output_path, organism_name)
-            
-            print(f'\n[2.2] Generating structure summary tables...')
-            create_summary_structure_file(output_path, organism_name, resolution_cutoff=resolution_cutoff, coverage_cutoff=coverage_cutoff, strain_taxid=strain_taxid)
-            
-            print(f'\n[2.3] Downloading PDB and AlphaFold structures...')
-            download_structures(output_path, organism_name)
-            
-            print(f'\n[2.4] Extracting reference structure chains...')
-            if not full_mode:
-                get_chain_reference_structure(output_path, organism_name)
-            else:
-                get_chain_all_pdbs(output_path, organism_name)
-
-            print(f'\n[2.4b] Checking reference coverage against the resolved residues...')
-            changed = validate_reference_structures(output_path, organism_name, resolution_cutoff=resolution_cutoff,
-                                                    coverage_cutoff=coverage_cutoff, strain_taxid=strain_taxid)
-            print(f'    ✓ Reference re-selected for {len(changed)} genes')
-            
-        except Exception as e:
-            logging.exception(f'\n    ✗ ERROR in Stage 2: {e}')
-            raise
-        
-        # ========== STAGE 2.5: ColabFold Model Generation (for missing structures) ==========
         print(f'\n{"─"*80}')
         print(f'STAGE 2.5: COLABFOLD MODEL GENERATION FOR MISSING STRUCTURES')
         print(f'{"─"*80}')
-        
-        if colabfold and not colabfold_all_models:
-            try:
-                print(f'\n[2.5.1] Generating ColabFold models for genes without structures...')
-                generate_colabfold_missing(output_path, organism_name, amber_option=amber_option, gpu_option=gpu_option)
-                print(f'    ✓ ColabFold model generation complete')
-                
-            except Exception as e:
-                logging.exception(f'\n    ✗ ERROR in Stage 2.5: {e}')
-                raise
+        if colabfold:
+            map_results = structures_uniprot_mapping(output_path, organism_name)
+            for locus_tag in tqdm(loci, desc='ColabFold'):
+                structures_colabfold_locus(output_path, organism_name, locus_tag, settings, map_results)
+            print(f'    ✓ ColabFold model generation complete')
 
-        if colabfold and colabfold_all_models:
-            try:
-                print(f'\n[2.5.1] Generating ColabFold models for ALL genes in the organism...')
-                generate_colabfold_all(output_path, organism_name, amber_option=amber_option, gpu_option=gpu_option)
-                print(f'    ✓ ColabFold model generation complete')
-                
-            except Exception as e:
-                logging.exception(f'\n    ✗ ERROR in Stage 2.5: {e}')
-                raise
-        
-        # ========== STAGE 3: Pocket Detection ==========
         print(f'\n{"─"*80}')
         print(f'STAGE 3: DRUGGABLE POCKET DETECTION')
         print(f'{"─"*80}')
-        
-        try:
-            print(f'\n[3.1] Running FPocket for all structures...')
-            structures_dir = os.path.join(output_path, organism_name, 'structures')
-            pockets_finder_for_all_loci(output_path, organism_name, container_engine=container_engine, full_mode=full_mode, colabfold=colabfold, colabfold_all_models=colabfold_all_models, resolution_cutoff=resolution_cutoff, coverage_cutoff=coverage_cutoff)
-            
-            print(f'\n[3.2] Running P2Rank for all structures...')
-            p2rank_finder_for_all_loci(output_path, organism_name, cpus, container_engine=container_engine, full_mode=full_mode, colabfold=colabfold, colabfold_all_models=colabfold_all_models, resolution_cutoff=resolution_cutoff, coverage_cutoff=coverage_cutoff)
-            
-            print(f'\n[3.3] Merging structure and pocket data...')
-            merged_data = merge_structure_data(output_path, organism_name, full_mode=full_mode, colabfold=colabfold, colabfold_all_models=colabfold_all_models)
-            print(f'    ✓ Processed {len(merged_data)} genes')
-            
-            print(f'\n[3.4] Creating final summary table...')
-            final_df = final_structure_table(output_path, organism_name, full_mode=full_mode, colabfold=colabfold, colabfold_all_models=colabfold_all_models)
-            
-        except Exception as e:
-            logging.exception(f'\n    ✗ ERROR in Stage 3: {e}')
-            raise
-        
-        # ========== STAGE 4: Generate Report ==========
-        print(f'\n{"─"*80}')
-        print(f'STAGE 4: GENERATING STRUCTURE ANALYSIS REPORT')
-        print(f'{"─"*80}')
-        
-        try:
-            generate_structure_report(output_path, organism_name)
-        except Exception as e:
-            logging.exception(f'\n    ✗ ERROR in Stage 4 (Report generation): {e}')
-            # Don't raise - report generation is non-critical
-        
-        # ========== Pipeline Complete ==========
-        print(f'\n{"="*80}')
-        print(f'Pipeline finished')
-        print(f'{"="*80}')
-        
-        files.write_manifest(final_table_path, pipeline_parameters, extra={'genes': len(final_df)})
+        print(f'\n[3.1] Running FPocket and P2Rank for all structures...')
+        for locus_tag in tqdm(loci, desc='Pockets'):
+            structures_pockets_locus(output_path, organism_name, locus_tag, settings)
 
-        print(f'\nResults saved to: {final_table_path}')
-        print(f'Structure data: {os.path.join(structure_dir, f"{organism_name}_structure_data.json")}')
-    
-    elif not final_structure_table_current(final_table_path):
-        # Built before pocket pLDDT existed: the pocket runs are reused, only the
-        # parsed pockets, the merged data and the table are rebuilt.
-        print(f'{final_table_path} predates the pocket pLDDT filter; rebuilding it from the existing pocket results.')
-        merge_structure_data(output_path, organism_name, full_mode=full_mode, colabfold=colabfold, colabfold_all_models=colabfold_all_models)
-        final_df = final_structure_table(output_path, organism_name, full_mode=full_mode, colabfold=colabfold, colabfold_all_models=colabfold_all_models)
-        files.write_manifest(final_table_path, pipeline_parameters, extra={'genes': len(final_df)})
-        try:
-            generate_structure_report(output_path, organism_name)
-        except Exception as e:
-            logging.exception(f'Error generating report: {e}')
-
-    elif not full_mode and _revalidate_references(
-            output_path, organism_name, cpus, container_engine, colabfold, colabfold_all_models,
-            resolution_cutoff, coverage_cutoff, strain_taxid):
-        # A reference failed a check added after the table was built (e.g. a chimeric
-        # PDB): pockets were run for the new references only; rebuild the table.
-        # Both files are reused whenever they exist, so they must go first or the
-        # former references would stay in the table.
-        for stale in (os.path.join(structure_dir, f'{organism_name}_structure_data.json'), final_table_path):
-            if os.path.isfile(stale):
-                os.remove(stale)
-        merge_structure_data(output_path, organism_name, full_mode=full_mode, colabfold=colabfold, colabfold_all_models=colabfold_all_models)
-        final_df = final_structure_table(output_path, organism_name, full_mode=full_mode, colabfold=colabfold, colabfold_all_models=colabfold_all_models)
-        files.write_manifest(final_table_path, pipeline_parameters, extra={'genes': len(final_df)})
-        try:
-            generate_structure_report(output_path, organism_name)
-        except Exception as e:
-            logging.exception(f'Error generating report: {e}')
-
-    else:
-        print(f'Final structure summary table already exists at {final_table_path}, loading existing data.')
-        # Keep "NA" as string (valid chain name) instead of treating it as NaN
-        final_df = pd.read_csv(final_table_path, sep='\t', dtype={'structure': str}, keep_default_na=False, na_values=['', '#N/A', '#N/A N/A', '#NA', '-1.#IND', '-1.#QNAN', '-NaN', '-nan', '1.#IND', '1.#QNAN', '<NA>', 'N/A', 'NULL', 'NaN', 'n/a', 'nan', 'null'])
-        
-        # Generate report even if table already exists
-        try:
-            print(f'\nGenerating structure analysis report...')
-            generate_structure_report(output_path, organism_name)
-        except Exception as e:
-            logging.exception(f'Error generating report: {e}')
-        
-    return final_df
+    return structures_finish(output_path, organism_name, settings)
 
 
 def get_reference_structure_path(output_path, organism_name, locus_tag):

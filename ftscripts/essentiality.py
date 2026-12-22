@@ -4,7 +4,13 @@ import os
 import pandas as pd
 import multiprocessing
 
-def essential_deg_blast(databases_path, output_path, organism_name, cpus=multiprocessing.cpu_count()):
+def deg_blast_output(output_path, organism_name):
+    """Path of the BLASTP output against DEG."""
+    return os.path.join(output_path, organism_name, 'essentiality', 'deg_blast.tsv')
+
+
+def essential_deg_blast(databases_path, output_path, organism_name, cpus=multiprocessing.cpu_count(),
+                        query=None, output=None):
 
     """
     Runs NCBI BLASTP against DEG bacterial proteome.
@@ -24,10 +30,10 @@ def essential_deg_blast(databases_path, output_path, organism_name, cpus=multipr
 
     #Organism files
     organism_path = os.path.join(output_path, organism_name)
-    organism_prot_seq_path = os.path.join(organism_path, f'genome/{organism_name}.faa')
+    # query/output: one chunk of the proteome and its own output, in the Nextflow pipeline.
+    organism_prot_seq_path = query or os.path.join(organism_path, f'genome/{organism_name}.faa')
 
-    essentiality_path = os.path.join(organism_path, 'essentiality')
-    blast_output_path = os.path.join(essentiality_path, 'deg_blast.tsv')
+    blast_output_path = output or deg_blast_output(output_path, organism_name)
 
     programs.run_blastp(
         blastdb= deg_index_path,

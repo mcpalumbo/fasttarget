@@ -3,7 +3,7 @@ import configuration
 import pandas as pd
 import argparse
 import multiprocessing
-from ftscripts import files, structures, pathways, offtargets, genome, essentiality, metadata, alphafill, functional_annotations, foldseek_pocket_alignment, eggnog
+from ftscripts import files, programs, structures, pathways, offtargets, genome, essentiality, metadata, alphafill, functional_annotations, foldseek_pocket_alignment, eggnog
 from datetime import datetime
 import logging
 import sys
@@ -101,6 +101,116 @@ def prepare_genome_files(config, output_path):
 
     logging.info(f'Genome files created in {output_path}/{organism_name}')
 
+def metabolism_ptools_step(config, output_path):
+    """Pathway Tools metabolism: centrality, edges and the three chokepoint tables."""
+    organism_name = config.organism['name']
+    if not config.metabolism_pathwaytools:
+        logging.info('Metabolic analysis with Pathway Tools files not enabled')
+        return []
+    try:
+        print_stylized('Metabolic analysis - Pathway Tools')
+        print('Using Pathway Tools output files')
+
+        logging.info('Starting metabolic analysis')
+
+        sbml_file =  config.metabolism_pathwaytools['sbml_file']
+        chokepoint_file = config.metabolism_pathwaytools['chokepoint_file']
+        smarttable_file = config.metabolism_pathwaytools['smarttable_file']
+        curated_ubiquitous_file = config.metabolism_pathwaytools.get('curated_ubiquitous_file', None)
+
+        # Handle empty string or None for curated_ubiquitous_file
+        if curated_ubiquitous_file == "" or curated_ubiquitous_file is None:
+            curated_ubiquitous_file = None
+
+        logging.info(f'SBML file: {sbml_file}')
+        logging.info(f'Chokepoint file: {chokepoint_file}')
+        logging.info(f'Smarttable file: {smarttable_file}')
+        if curated_ubiquitous_file:
+            logging.info(f'Curated ubiquitous file: {curated_ubiquitous_file}')
+        else:
+            logging.info('Curated ubiquitous file: Not provided (will use auto-generated)')
+
+        # Parse metabolic files, make network and calculate centrality
+        df_centrality, df_edges, producing_df, consuming_df, both_df = pathways.run_metabolism_ptools (output_path, organism_name, sbml_file, chokepoint_file, smarttable_file, curated_ubiquitous_file, network_settings=config.metabolism_pathwaytools.get('network_metrics'))
+        logging.info('Metabolic analysis finished')
+        return [df_centrality, df_edges, producing_df, consuming_df, both_df]
+    except Exception as e:
+        record_failure('metabolic analysis (Pathway Tools)', e)
+        return []
+
+
+def metabolism_sbml_step(config, output_path):
+    """MetaGraphTools metabolism from an SBML model: centrality, degree and chokepoints."""
+    organism_name = config.organism['name']
+    if not config.metabolism_sbml:
+        logging.info('Metabolic analysis with SBML file not enabled')
+        return []
+    try:
+        print_stylized('Metabolic analysis - Custom SBML file')
+        print('Using SBML file and MetaGraphTools')
+
+        logging.info('Starting metabolic analysis')
+
+        sbml_file =  config.metabolism_sbml['sbml_file']
+        filter_file = config.metabolism_sbml.get('filter_file', None)
+
+        # Handle empty string or None for filter_file
+        if filter_file == "" or filter_file is None:
+            filter_file = None
+
+        logging.info(f'SBML file: {sbml_file}')
+        if filter_file:
+            logging.info(f'Filter file: {filter_file}')
+        else:
+            logging.info('Filter file: Not provided (will use default frequency filter)')
+
+        # Parse metabolic files, make network and calculate centrality
+        mgt_bc_df, mgt_degree_df, mgt_consumption_df, mgt_production_df = pathways.run_metabolism_sbml (output_path, organism_name, sbml_file, filter_file, container_engine=config.container_engine, network_settings=config.metabolism_sbml.get('network_metrics'))
+        logging.info('Metabolic analysis from SBML with MetaGraphTools finished')
+        return [mgt_bc_df, mgt_degree_df, mgt_consumption_df, mgt_production_df]
+    except Exception as e:
+        record_failure('metabolic analysis (SBML)', e)
+        return []
+
+
+def metabolism_annotation_step(config, output_path):
+    """KEGG and GO annotation of the genes."""
+    if not getattr(config, 'metabolism_annotation', False):
+        return []
+    try:
+        annotation = config.metabolism_annotation
+        sbml_file = annotation.get('sbml_file')
+        if not sbml_file:
+            for section in (config.metabolism_sbml, config.metabolism_pathwaytools):
+                if section:
+                    sbml_file = section.get('sbml_file')
+                    break
+        table = functional_annotations.annotate(
+            output_path, config.organism['name'], config.organism['strain_taxid'],
+            sbml_file=sbml_file, organism_code=annotation.get('kegg_organism'),
+            include_slim=annotation.get('go_slim', True),
+        )
+        return [table]
+    except Exception as error:
+        record_failure('metabolic functional annotation (KEGG/GO)', error)
+        return []
+
+
+def metabolism_eggnog_step(config, output_path):
+    """COG, KEGG and Pfam annotations from an eggNOG-mapper run."""
+    if not getattr(config, 'metabolism_eggnog', False):
+        return []
+    try:
+        settings = config.metabolism_eggnog
+        logging.info(f"eggNOG-mapper annotations: {settings['annotations_file']}")
+        return [eggnog.annotate(
+            output_path, config.organism['name'], settings['annotations_file'],
+            min_confidence=settings.get('min_confidence', 'medium'))]
+    except Exception as error:
+        record_failure('eggNOG-mapper annotation (COG/KEGG/Pfam)', error)
+        return []
+
+
 def metabolic_module(config, output_path):
     """
     Run metabolic analysis based on configuration.
@@ -108,116 +218,44 @@ def metabolic_module(config, output_path):
     :param output_path: Path to the output directory.
     :return: List of resulting DataFrames.
     """
+    return [*metabolism_ptools_step(config, output_path),
+            *metabolism_sbml_step(config, output_path),
+            *metabolism_annotation_step(config, output_path),
+            *metabolism_eggnog_step(config, output_path)]
 
-    organism_name = config.organism['name']
-    module_tables = []
 
-    # Run METABOLIC ANALYSIS
-    if config.metabolism_pathwaytools:
-        try:
-            print_stylized('Metabolic analysis - Pathway Tools')
-            print('Using Pathway Tools output files')
+def structure_options(config):
+    """
+    The structure-stage options a configuration selects.
 
-            logging.info('Starting metabolic analysis')
+    Shared by structure_module (one call to structures.pipeline_structures) and
+    the per-locus Nextflow steps (structures.structure_settings), so both run the
+    stage with the same options.
+    """
+    pocket_full_mode = config.structures.get('pocket_full_mode', False) if config.structures else False
+    amber_option = gpu_option = colabfold_all_models_option = False
+    if config.colabfold:
+        amber_option = config.colabfold.get('amber', False)
+        gpu_option = config.colabfold.get('gpu', False)
+        colabfold_all_models_option = config.colabfold.get('colabfold_run_all', False)
+    uniparc_fallback_option = bool(config.structures.get('uniparc_fallback', False)) if config.structures else False
+    return dict(resolution_cutoff=3.5,
+                coverage_cutoff=40.0,
+                container_engine=config.container_engine,
+                full_mode=pocket_full_mode,
+                amber_option=amber_option,
+                gpu_option=gpu_option,
+                colabfold=config.colabfold,
+                colabfold_all_models=colabfold_all_models_option,
+                uniparc_fallback=uniparc_fallback_option)
 
-            sbml_file =  config.metabolism_pathwaytools['sbml_file']
-            chokepoint_file = config.metabolism_pathwaytools['chokepoint_file']
-            smarttable_file = config.metabolism_pathwaytools['smarttable_file']
-            curated_ubiquitous_file = config.metabolism_pathwaytools.get('curated_ubiquitous_file', None)
-            
-            # Handle empty string or None for curated_ubiquitous_file
-            if curated_ubiquitous_file == "" or curated_ubiquitous_file is None:
-                curated_ubiquitous_file = None
 
-            logging.info(f'SBML file: {sbml_file}')
-            logging.info(f'Chokepoint file: {chokepoint_file}')
-            logging.info(f'Smarttable file: {smarttable_file}')
-            if curated_ubiquitous_file:
-                logging.info(f'Curated ubiquitous file: {curated_ubiquitous_file}')
-            else:
-                logging.info('Curated ubiquitous file: Not provided (will use auto-generated)')
+def structure_settings(config, cpus):
+    """structures.structure_settings for this configuration."""
+    return structures.structure_settings(config.organism['tax_id'], config.organism['strain_taxid'],
+                                         cpus=cpus, **structure_options(config))
 
-            # Parse metabolic files, make network and calculate centrality
-            df_centrality, df_edges, producing_df, consuming_df, both_df = pathways.run_metabolism_ptools (output_path, organism_name, sbml_file, chokepoint_file, smarttable_file, curated_ubiquitous_file, network_settings=config.metabolism_pathwaytools.get('network_metrics'))
-            module_tables.append(df_centrality)
-            module_tables.append(df_edges)
-            module_tables.append(producing_df)
-            module_tables.append(consuming_df)
-            module_tables.append(both_df)
 
-            logging.info('Metabolic analysis finished')
-
-        except Exception as e:
-            record_failure('metabolic analysis (Pathway Tools)', e)
-    else:
-        logging.info('Metabolic analysis with Pathway Tools files not enabled')
-    
-
-    if config.metabolism_sbml:
-        try:
-            print_stylized('Metabolic analysis - Custom SBML file')
-            print('Using SBML file and MetaGraphTools')
-            
-            logging.info('Starting metabolic analysis')
-
-            sbml_file =  config.metabolism_sbml['sbml_file']
-            filter_file = config.metabolism_sbml.get('filter_file', None)
-            
-            # Handle empty string or None for filter_file
-            if filter_file == "" or filter_file is None:
-                filter_file = None
-
-            logging.info(f'SBML file: {sbml_file}')
-            if filter_file:
-                logging.info(f'Filter file: {filter_file}')
-            else:
-                logging.info('Filter file: Not provided (will use default frequency filter)')
-
-            # Parse metabolic files, make network and calculate centrality
-            mgt_bc_df, mgt_degree_df, mgt_consumption_df, mgt_production_df = pathways.run_metabolism_sbml (output_path, organism_name, sbml_file, filter_file, container_engine=config.container_engine, network_settings=config.metabolism_sbml.get('network_metrics'))
-
-            module_tables.append(mgt_bc_df)
-            module_tables.append(mgt_degree_df)
-            module_tables.append(mgt_consumption_df)
-            module_tables.append(mgt_production_df)
-
-            logging.info('Metabolic analysis from SBML with MetaGraphTools finished')
-
-        except Exception as e:
-            record_failure('metabolic analysis (SBML)', e)
-    else:
-        logging.info('Metabolic analysis with SBML file not enabled')
-    
-    if getattr(config, 'metabolism_annotation', False):
-        try:
-            annotation = config.metabolism_annotation
-            sbml_file = annotation.get('sbml_file')
-            if not sbml_file:
-                for section in (config.metabolism_sbml, config.metabolism_pathwaytools):
-                    if section:
-                        sbml_file = section.get('sbml_file')
-                        break
-            table = functional_annotations.annotate(
-                output_path, organism_name, config.organism['strain_taxid'],
-                sbml_file=sbml_file, organism_code=annotation.get('kegg_organism'),
-                include_slim=annotation.get('go_slim', True),
-            )
-            module_tables.append(table)
-        except Exception as error:
-            record_failure('metabolic functional annotation (KEGG/GO)', error)
-
-    if getattr(config, 'metabolism_eggnog', False):
-        try:
-            settings = config.metabolism_eggnog
-            logging.info(f"eggNOG-mapper annotations: {settings['annotations_file']}")
-            module_tables.append(eggnog.annotate(
-                output_path, organism_name, settings['annotations_file'],
-                min_confidence=settings.get('min_confidence', 'medium')))
-        except Exception as error:
-            record_failure('eggNOG-mapper annotation (COG/KEGG/Pfam)', error)
-
-    return module_tables
-    
 def structure_module(config, databases_path, output_path, cpus):
     """
     Run structure analysis based on configuration.
@@ -228,64 +266,31 @@ def structure_module(config, databases_path, output_path, cpus):
     :return: List of resulting DataFrames.
     """
 
-    module_tables = []
-    
-    # Run STRUCTURES
     organism_name = config.organism['name']
     tax_id = config.organism['tax_id']
     strain_taxid = config.organism['strain_taxid']
 
-    if config.structures:
-        try:
-            print_stylized('STRUCTURES')
-            logging.info('Starting structures analysis')
-
-            logging.info(f'Species Tax ID: {tax_id}')
-            logging.info(f'Strain Tax ID: {strain_taxid}')
-
-            pocket_full_mode = config.structures.get('pocket_full_mode', False)
-            logging.info(f'Pocket full mode: {pocket_full_mode}')
-
-            #Colabfold options
-            amber_option = False
-            gpu_option = False
-            colabfold_all_models_option = False
-            if config.colabfold:
-                amber_option = config.colabfold.get('amber', False)
-                gpu_option = config.colabfold.get('gpu', False)
-                colabfold_all_models_option = config.colabfold.get('colabfold_run_all', False)
-            logging.info(f'ColabFold Amber option: {amber_option}')
-            logging.info(f'ColabFold GPU option: {gpu_option}')
-            logging.info(f'ColabFold Run All Models option: {colabfold_all_models_option}')
-
-            uniparc_fallback_option = bool(config.structures.get('uniparc_fallback', False)) if config.structures else False
-            logging.info(f'UniParc exact-identity fallback option: {uniparc_fallback_option}')
-
-
-            # Run complete structure pipeline: UniProt mapping, structure download, and pocket detection
-            df_structures = structures.pipeline_structures(output_path, 
-                                                            organism_name, 
-                                                            tax_id, 
-                                                            strain_taxid, 
-                                                            cpus=cpus,
-                                                            resolution_cutoff=3.5, 
-                                                            coverage_cutoff=40.0,
-                                                            container_engine=config.container_engine, 
-                                                            full_mode=pocket_full_mode, 
-                                                            amber_option=amber_option, 
-                                                            gpu_option=gpu_option,
-                                                            colabfold=config.colabfold,
-                                                            colabfold_all_models=colabfold_all_models_option,
-                                                            uniparc_fallback=uniparc_fallback_option)
-            logging.info('Structures analysis finished')
-            module_tables.append(df_structures)
-
-        except Exception as e:
-            record_failure('structures analysis', e)
-    else:
+    if not config.structures:
         logging.info('Structures analysis not enabled')
-    
-    return module_tables
+        return []
+    try:
+        print_stylized('STRUCTURES')
+        logging.info('Starting structures analysis')
+        logging.info(f'Species Tax ID: {tax_id}')
+        logging.info(f'Strain Tax ID: {strain_taxid}')
+        options = structure_options(config)
+        for name in ('full_mode', 'amber_option', 'gpu_option', 'colabfold_all_models', 'uniparc_fallback'):
+            logging.info(f'Structure option {name}: {options[name]}')
+
+        # Run complete structure pipeline: UniProt mapping, structure download, and pocket detection
+        df_structures = structures.pipeline_structures(output_path, organism_name, tax_id, strain_taxid,
+                                                       cpus=cpus, **options)
+        logging.info('Structures analysis finished')
+        return [df_structures]
+    except Exception as e:
+        record_failure('structures analysis', e)
+        return []
+
 
 def prepare_alphafill_mapping(config, output_path, cpus):
     """Reuse the structure mapping or build only the UniProt mapping stages."""
@@ -355,63 +360,183 @@ def alphafill_module(config, output_path, cpus):
     return tables
 
 
-def ligands_module(config, output_path, cpus, databases_path=None):
-    """Run independent ligand sources and retain one summary row per locus."""
+def alphafill_step(config, output_path, cpus):
+    """AlphaFill ligands transplanted onto the AlphaFold models, and their pocket overlap."""
     if not getattr(config, 'ligands', False):
+        return []
+    print_stylized('LIGANDS')
+    try:
+        return alphafill_module(config, output_path, cpus)
+    except Exception as error:
+        if getattr(config, 'alphafill', False) and config.alphafill.get('strict_errors', False):
+            raise
+        record_failure('AlphaFill ligand analysis', error)
+        return []
+
+
+def ligand_source_step(config, source, output_path, cpus, databases_path=None):
+    """
+    Known ligands of one source (chembl or bindingdb), one summary row per locus.
+
+    A failure still yields a summary, with status 'error' for every locus, unless
+    the source asks for strict_errors, which stops the run.
+    """
+    options = getattr(config, source, False) if getattr(config, 'ligands', False) else False
+    if not options:
         return []
     from pathlib import Path
     import json
     from ftscripts import chembl, bindingdb
     from ftscripts.ligand_inputs import resolve_database, local_path, validate_options
-    print_stylized('LIGANDS')
-    try:
-        tables = alphafill_module(config, output_path, cpus)
-    except Exception as error:
-        if getattr(config, 'alphafill', False) and config.alphafill.get('strict_errors', False):
-            raise
-        record_failure('AlphaFill ligand analysis', error)
-        tables = []
+    runner = {'chembl': chembl.run_chembl, 'bindingdb': bindingdb.run_bindingdb}[source]
     databases_path = Path(databases_path or Path(__file__).resolve().parent / 'databases')
     organism = config.organism['name']
     base = Path(output_path) / organism
-    for source, runner in (('chembl', chembl.run_chembl), ('bindingdb', bindingdb.run_bindingdb)):
-        options = getattr(config, source, False)
-        if not options:
-            continue
-        destination = base / 'ligands' / source
-        try:
-            settings = validate_options(source, options)
-            database = resolve_database(source, settings.pop('database'), databases_path)
-            settings.pop('enabled', None)
-            settings.pop('strict_errors')
-            taxonomy = local_path(config.ligands.get('taxonomy_dir') or 'ncbi_taxonomy', databases_path)
-            logging.info('Starting %s with local database %s', source, database)
-            result = runner(database, config.organism['tax_id'], destination,
-                            proteins_fasta=base / 'genome' / f'{organism}.faa',
-                            taxonomy_dir=taxonomy, threads=cpus, **settings)
-            summary = result['summary']
-            genes = list(dict.fromkeys(metadata.ref_gbk_locus(output_path, organism)))
-            expected = ['gene', f'{source}_status', f'{source}_target_count',
-                        f'{source}_compounds', f'{source}_compound_count']
-            if list(summary.columns) != expected or summary['gene'].duplicated().any() or set(summary['gene']) != set(genes):
-                raise ValueError(f'{source} summary must contain exactly one row per reference locus and the five summary columns')
-            destination.mkdir(parents=True, exist_ok=True)
-            (destination / 'pipeline_status.json').write_text(json.dumps({'status': 'completed'}) + '\n')
-            tables.append(summary)
-        except Exception as error:
-            record_failure(f'{source} ligand analysis', error)
-            destination.mkdir(parents=True, exist_ok=True)
-            (destination / 'pipeline_status.json').write_text(json.dumps({'status': 'failed', 'error': str(error)}) + '\n')
-            genes = list(dict.fromkeys(metadata.ref_gbk_locus(output_path, organism)))
-            summary = pd.DataFrame({'gene': genes, f'{source}_status': 'error',
-                                    f'{source}_target_count': pd.NA, f'{source}_compounds': pd.NA,
-                                    f'{source}_compound_count': pd.NA})
-            for extension, separator in (('tsv', '\t'), ('csv', ',')):
-                summary.to_csv(destination / f'{source}_summary.{extension}', sep=separator, index=False)
-            if options.get('strict_errors', False):
-                raise
-            tables.append(summary)
-    return tables
+    destination = base / 'ligands' / source
+    try:
+        settings = validate_options(source, options)
+        database = resolve_database(source, settings.pop('database'), databases_path)
+        settings.pop('enabled', None)
+        settings.pop('strict_errors')
+        taxonomy = local_path(config.ligands.get('taxonomy_dir') or 'ncbi_taxonomy', databases_path)
+        logging.info('Starting %s with local database %s', source, database)
+        result = runner(database, config.organism['tax_id'], destination,
+                        proteins_fasta=base / 'genome' / f'{organism}.faa',
+                        taxonomy_dir=taxonomy, threads=cpus, **settings)
+        summary = result['summary']
+        genes = list(dict.fromkeys(metadata.ref_gbk_locus(output_path, organism)))
+        expected = ['gene', f'{source}_status', f'{source}_target_count',
+                    f'{source}_compounds', f'{source}_compound_count']
+        if list(summary.columns) != expected or summary['gene'].duplicated().any() or set(summary['gene']) != set(genes):
+            raise ValueError(f'{source} summary must contain exactly one row per reference locus and the five summary columns')
+        destination.mkdir(parents=True, exist_ok=True)
+        (destination / 'pipeline_status.json').write_text(json.dumps({'status': 'completed'}) + '\n')
+        return [summary]
+    except Exception as error:
+        record_failure(f'{source} ligand analysis', error)
+        destination.mkdir(parents=True, exist_ok=True)
+        (destination / 'pipeline_status.json').write_text(json.dumps({'status': 'failed', 'error': str(error)}) + '\n')
+        genes = list(dict.fromkeys(metadata.ref_gbk_locus(output_path, organism)))
+        summary = pd.DataFrame({'gene': genes, f'{source}_status': 'error',
+                                f'{source}_target_count': pd.NA, f'{source}_compounds': pd.NA,
+                                f'{source}_compound_count': pd.NA})
+        for extension, separator in (('tsv', '\t'), ('csv', ',')):
+            summary.to_csv(destination / f'{source}_summary.{extension}', sep=separator, index=False)
+        if options.get('strict_errors', False):
+            raise
+        return [summary]
+
+
+def ligands_module(config, output_path, cpus, databases_path=None):
+    """Run independent ligand sources and retain one summary row per locus."""
+    if not getattr(config, 'ligands', False):
+        return []
+    return [*alphafill_step(config, output_path, cpus),
+            *ligand_source_step(config, 'chembl', output_path, cpus, databases_path),
+            *ligand_source_step(config, 'bindingdb', output_path, cpus, databases_path)]
+
+
+def core_prepare_step(config, output_path, cpus):
+    """
+    Download the genomes and select the cohort the core-genome programs compare.
+
+    :return: The output path the programs run on, or None when the core analysis
+        is disabled or this step failed (recorded as 'core analysis').
+    """
+    if not config.core:
+        logging.info('Core analysis not enabled')
+        return None
+    organism_name = config.organism['name']
+    tax_id = config.organism['tax_id']
+    try:
+        print_stylized('CORE ANALYSIS')
+
+        logging.info('Starting core analysis')
+
+        # Read accession list if provided. A named file that cannot be read, or
+        # that holds no accession, stops the core analysis: downloading by tax_id
+        # instead would compute the core genome from a different set of genomes
+        # and turn host filtering back on, with only a line in the log to say so.
+        accession_list = None
+        accession_file = config.core.get('accession_file')
+        if accession_file is not None and str(accession_file).strip() not in ('', 'null'):
+            if not os.path.isfile(accession_file):
+                raise FileNotFoundError(
+                    f'core.accession_file not found: {accession_file}. Remove the option '
+                    f'to download genomes by tax_id instead.')
+            print(f'Reading accession list from: {accession_file}')
+            with open(accession_file, 'r') as f:
+                accession_list = [line.strip() for line in f if line.strip() and not line.startswith('#')]
+            if not accession_list:
+                raise ValueError(
+                    f'core.accession_file has no accessions: {accession_file}. Remove the '
+                    f'option to download genomes by tax_id instead.')
+            print(f'Found {len(accession_list)} accessions to download')
+            logging.info(f'Using accession list with {len(accession_list)} genomes')
+
+        # Download complete NCBI genomes from organism tax id or accession list
+        if accession_list:
+            print('----- 1. Downloading specific genomes from accession list -----')
+        else:
+            print('----- 1. Downloading tax_id genomes from NCBI -----')
+        genome.core_download_genomes_ncbi(output_path, organism_name, tax_id, accession_list=accession_list)
+        genome.core_download_missing_accessions(output_path, organism_name, tax_id, accession_list=accession_list)
+        logging.info('Genomes downloaded')
+        genome.conservation_annotation_report(
+            os.path.join(output_path, organism_name, 'conservation', f'{organism_name}_dataset', 'ncbi_dataset', 'data'),
+            os.path.join(output_path, organism_name, 'conservation', 'annotation_provenance.tsv'))
+
+        # Keep genomes with human as host. Check presence of .gff and .faa files for each strain
+        print('----- 1. Selecting genomes -----')
+        # If accession_list was provided, don't filter by host; otherwise filter for human host
+        filter_by_host = accession_list is None or len(accession_list) == 0
+        from ftscripts import dereplication
+        output_path = dereplication.prepare(output_path, organism_name, config.core, cpus,
+                                            filter_by_host, config.container_engine)
+        logging.info('Genomes filtered')
+        print('----- 1. Finished -----')
+        return output_path
+    except Exception as e:
+        record_failure('core analysis', e)
+        return None
+
+
+CORE_PROGRAMS = ('roary', 'panaroo', 'corecruncher')
+
+
+def core_program_step(config, program, output_path, cpus):
+    """Run one core-genome program on the selected cohort and parse its table."""
+    if not config.core or not config.core.get(program):
+        logging.info(f'{program} not enabled')
+        return []
+    organism_name = config.organism['name']
+    min_identity = config.core['min_identity']
+    min_core_freq = config.core['min_core_freq']
+    label = {'roary': 'Roary', 'panaroo': 'Panaroo', 'corecruncher': 'CoreCruncher'}[program]
+    try:
+        print(f'----- 2. Running {label} -----')
+        logging.info(f'Starting {label} analysis')
+        if program == 'panaroo':
+            genome.core_genome_programs(output_path, organism_name, min_core_freq, min_identity, cpus,
+                                        program_list=['panaroo'], container_engine=config.container_engine,
+                                        panaroo_mode=config.core.get('panaroo_mode', 'strict'))
+        else:
+            genome.core_genome_programs(output_path, organism_name, min_core_freq, min_identity, cpus,
+                                        program_list=[program], container_engine=config.container_engine)
+        print(f'----- 2. Parsing {label} results -----')
+        if program == 'roary':
+            table = genome.roary_output(output_path, organism_name, core_threshold=min_core_freq/100)
+        elif program == 'panaroo':
+            table = genome.panaroo_output(output_path, organism_name, core_threshold=min_core_freq/100)
+        else:
+            table = genome.corecruncher_output(output_path, organism_name, core_threshold=min_core_freq,
+                                               identity=min_identity, cpus=cpus)
+        logging.info(f'{label} analysis finished')
+        print('----- 2. Finished -----')
+        return [table]
+    except Exception as e:
+        record_failure(f'{label} analysis', e)
+        return []
 
 
 def conservation_module(config, databases_path, output_path, cpus):
@@ -423,122 +548,224 @@ def conservation_module(config, databases_path, output_path, cpus):
     :param cpus: Number of CPUs to use.
     :return: List of resulting DataFrames.
     """
+    selected = core_prepare_step(config, output_path, cpus)
+    if selected is None:
+        return []
+    tables = []
+    for program in CORE_PROGRAMS:
+        tables.extend(core_program_step(config, program, selected, cpus))
+    return tables
 
-    module_tables = []
-    
-    # Run CORE ANALYSIS
+
+def human_offtarget_step(config, databases_path, output_path, cpus):
+    """BLASTP against the human proteome, then its per-gene table."""
+    if not config.offtarget or not config.offtarget['human']:
+        logging.info('Human offtarget analysis not enabled')
+        return []
     organism_name = config.organism['name']
-    tax_id = config.organism['tax_id']
+    try:
+        print_stylized('HUMAN OFFTARGET')
 
-    if config.core:
+        human_blast_output = offtargets.human_offtarget_blast_output(output_path, organism_name)
+
+        if not files.step_completed(human_blast_output):
+            # Run blastp search
+            print('-----  Blastp search -----')
+            offtargets.human_offtarget_blast(databases_path, output_path, organism_name, cpus)
+            logging.info('Human offtarget blast search finished')
+        else:
+            logging.info('Blast with human already done')
+            print('Blast output file found')
+            print(human_blast_output)
+
+        # Parse results
+        df_human = offtargets.human_offtarget_parse(output_path, organism_name)
+        logging.info('Human offtarget analysis finished')
+        print('----- Finished -----')
+        return [df_human]
+    except Exception as e:
+        record_failure('human offtarget analysis', e)
+        return []
+
+
+def microbiome_catalogue_name(catalogue):
+    return catalogue.get('name') if isinstance(catalogue, dict) else catalogue
+
+
+def microbiome_catalogue_step(config, databases_path, output_path, cpus, index):
+    """
+    DIAMOND search of one microbiome catalogue, its per-gene tables and, for the
+    human gut, the Silva core and prevalence panels.
+
+    Each catalogue on its own: the searches do not depend on each other, so a
+    failed one must not skip the catalogues after it.
+    """
+    organism_name = config.organism['name']
+    catalogue = config.offtarget["microbiome_catalogues"][index]
+    tables = []
+    try:
+        catalogue_name = catalogue['name']
+        identity_filter = float(catalogue['identity_filter'])
+        coverage_filter = float(catalogue['coverage_filter'])
+        threads_per_genome = config.offtarget.get('microbiome_threads_per_genome', 4)
+        print(f"----- {catalogue_name}: DIAMOND search -----")
+        offtargets.microbiome_offtarget_blast_species(
+            databases_path,
+            output_path,
+            organism_name,
+            catalogue_name,
+            identity_filter,
+            coverage_filter,
+            cpus,
+            threads_per_genome,
+        )
+        logging.info(
+            "%s microbiome search finished with identity=%s and coverage=%s",
+            catalogue_name,
+            identity_filter,
+            coverage_filter,
+        )
+        result_tables = offtargets.microbiome_species_parse(
+            databases_path,
+            output_path,
+            organism_name,
+            catalogue_name,
+            identity_filter,
+            coverage_filter,
+            export_taxonomy_details=True,
+        )
+        tables.extend(result_tables)
+        if catalogue_name == "human-gut":
+            try:
+                tables.append(offtargets.microbiome_silva_core_parse(
+                    databases_path, output_path, organism_name,
+                ))
+            except Exception as error:
+                record_failure('Silva core annotation', error)
+            try:
+                tables.append(offtargets.microbiome_silva_prevalence_parse(
+                    databases_path, output_path, organism_name,
+                ))
+            except Exception as error:
+                record_failure('Silva prevalence annotation', error)
+    except Exception as error:
+        record_failure(f'{microbiome_catalogue_name(catalogue)} microbiome offtarget analysis', error)
+    return tables
+
+
+def microbiome_offtarget_step(config, databases_path, output_path, cpus):
+    """Every configured microbiome catalogue, in order."""
+    if not config.offtarget or not config.offtarget['microbiome']:
+        logging.info('Microbiome offtarget analysis not enabled')
+        return []
+    tables = []
+    try:
+        print_stylized('MICROBIOME OFFTARGET')
+        for index in range(len(config.offtarget["microbiome_catalogues"])):
+            tables.extend(microbiome_catalogue_step(config, databases_path, output_path, cpus, index))
+        logging.info('Microbiome offtarget analysis finished')
+        print('----- Finished -----')
+    except Exception as e:
+        record_failure('microbiome offtarget analysis', e)
+    return tables
+
+
+def foldseek_offtarget_step(config, databases_path, output_path, cpus):
+    """Foldseek search of the reference structures (and ColabFold models) against human structures."""
+    if not (config.offtarget and config.structures and config.offtarget['foldseek_human']):
+        logging.info('Foldseek human offtarget analysis not enabled')
+        return []
+    organism_name = config.organism['name']
+    tables = []
+    try:
+        # config.structures only says structures were requested, not that
+        # they were produced. Searching an empty or partial structure set
+        # yields output that looks successful while silently covering
+        # fewer genes, so require real reference structures first.
+        reference_structures = structures.get_all_reference_structures(
+            output_path, organism_name, path_mode=True
+        )
+        available = {
+            locus_tag: path for locus_tag, path in (reference_structures or {}).items() if path
+        }
+        total_loci = len(reference_structures or {})
+
+        if not available:
+            skipped = (
+                'Foldseek human offtarget skipped: the structures module left no '
+                'reference structures to search.'
+            )
+            record_failure(
+                'Foldseek human offtarget analysis (no reference structures)',
+                RuntimeError(skipped),
+            )
+            return []
+        if len(available) < total_loci:
+            # Partial coverage is legitimate (a gene may have no structure at
+            # all), but it must be visible rather than inferred from counts.
+            # print only: stdout is captured into the log, so a paired
+            # logging call would record the same line twice and echo it to
+            # the terminal a second time.
+            print(
+                f'WARNING: Foldseek will cover {len(available)} of {total_loci} genes; '
+                f'{total_loci - len(available)} have no reference structure.'
+            )
+
+        print_stylized('FOLDSEEK HUMAN OFFTARGET')
+
+        # Run foldseek against human structures
+        foldseek_mapping = offtargets.run_foldseek_human_structures (databases_path, output_path, organism_name, container_engine=config.container_engine)
+        logging.info('Foldseek human offtarget search finished')
+
+        # Parse results
+        results_foldseek_dict = offtargets.foldseek_human_parser (output_path, organism_name, foldseek_mapping)
+        mapped_dict_foldseek = offtargets.merge_foldseek_data (output_path, organism_name)
+        final_foldseek_df = offtargets.final_foldseek_structure_table (output_path, organism_name, mapped_dict_foldseek)
+        tables.append(final_foldseek_df)
+
+        if config.colabfold and config.colabfold.get('colabfold_run_all', False):
+            foldseek_colab_mapping = offtargets.run_foldseek_human_colabfold_structures(
+                databases_path,
+                output_path,
+                organism_name,
+                container_engine=config.container_engine
+            )
+            logging.info('Foldseek human offtarget search for ColabFold structures finished')
+
+            results_foldseek_colab_dict = offtargets.foldseek_human_colabfold_parser(
+                output_path,
+                organism_name,
+                foldseek_colab_mapping
+            )
+            mapped_dict_foldseek_colab = offtargets.merge_foldseek_colabfold_data(
+                output_path,
+                organism_name
+            )
+            final_foldseek_colab_df = offtargets.final_foldseek_colabfold_structure_table(
+                output_path,
+                organism_name,
+                mapped_dict_foldseek_colab
+            )
+            tables.append(final_foldseek_colab_df)
+
+        # Compare pocket residues after all enabled Foldseek searches
+        # have written their residue-level alignments.
         try:
-            print_stylized('CORE ANALYSIS')
-            
-            logging.info('Starting core analysis')
+            organism_dir = os.path.join(output_path, organism_name)
+            foldseek_pocket_alignment.screen_to_tsv(
+                organism_dir,
+                os.path.join(databases_path, 'human_structures'),
+                os.path.join(organism_dir, 'offtarget', 'pocket_human_alignment.tsv'),
+            )
+        except Exception as error:
+            record_failure('Foldseek pocket-human alignment screen', error)
 
-            # Read accession list if provided. A named file that cannot be read, or
-            # that holds no accession, stops the core analysis: downloading by tax_id
-            # instead would compute the core genome from a different set of genomes
-            # and turn host filtering back on, with only a line in the log to say so.
-            accession_list = None
-            accession_file = config.core.get('accession_file')
-            if accession_file is not None and str(accession_file).strip() not in ('', 'null'):
-                if not os.path.isfile(accession_file):
-                    raise FileNotFoundError(
-                        f'core.accession_file not found: {accession_file}. Remove the option '
-                        f'to download genomes by tax_id instead.')
-                print(f'Reading accession list from: {accession_file}')
-                with open(accession_file, 'r') as f:
-                    accession_list = [line.strip() for line in f if line.strip() and not line.startswith('#')]
-                if not accession_list:
-                    raise ValueError(
-                        f'core.accession_file has no accessions: {accession_file}. Remove the '
-                        f'option to download genomes by tax_id instead.')
-                print(f'Found {len(accession_list)} accessions to download')
-                logging.info(f'Using accession list with {len(accession_list)} genomes')
+        logging.info('Foldseek human offtarget analysis finished')
+        print('----- Finished -----')
+    except Exception as e:
+        record_failure('Foldseek human offtarget analysis', e)
+    return tables
 
-            # Download complete NCBI genomes from organism tax id or accession list
-            if accession_list:
-                print('----- 1. Downloading specific genomes from accession list -----')
-            else:
-                print('----- 1. Downloading tax_id genomes from NCBI -----')
-            genome.core_download_genomes_ncbi(output_path, organism_name, tax_id, accession_list=accession_list)
-            genome.core_download_missing_accessions(output_path, organism_name, tax_id, accession_list=accession_list)
-            logging.info('Genomes downloaded')
-            genome.conservation_annotation_report(
-                os.path.join(output_path, organism_name, 'conservation', f'{organism_name}_dataset', 'ncbi_dataset', 'data'),
-                os.path.join(output_path, organism_name, 'conservation', 'annotation_provenance.tsv'))
-
-            # Keep genomes with human as host. Check presence of .gff and .faa files for each strain
-            print('----- 1. Selecting genomes -----')
-            # If accession_list was provided, don't filter by host; otherwise filter for human host
-            filter_by_host = accession_list is None or len(accession_list) == 0
-            from ftscripts import dereplication
-            output_path = dereplication.prepare(output_path, organism_name, config.core, cpus,
-                                                filter_by_host, config.container_engine)
-            logging.info('Genomes filtered')
-            print('----- 1. Finished -----')
-
-            min_identity = config.core['min_identity']
-            min_core_freq = config.core['min_core_freq']
-
-            if config.core['roary']:
-                try:
-                    #Run roary
-                    print('----- 2. Running Roary -----')
-                    logging.info('Starting Roary analysis')
-                    genome.core_genome_programs(output_path, organism_name, min_core_freq, min_identity, cpus, program_list=['roary'], container_engine=config.container_engine)
-                    # Parse output
-                    print('----- 2. Parsing Roary results -----')
-                    df_roary = genome.roary_output(output_path, organism_name, core_threshold=min_core_freq/100)
-                    module_tables.append(df_roary)
-                    logging.info('Roary analysis finished')
-                    print('----- 2. Finished -----')
-                except Exception as e:
-                    record_failure('Roary analysis', e)
-            else:
-                logging.info('Roary not enabled')
-
-            if config.core.get('panaroo'):
-                try:
-                    print('----- 2. Running Panaroo -----')
-                    logging.info('Starting Panaroo analysis')
-                    genome.core_genome_programs(output_path, organism_name, min_core_freq, min_identity, cpus,
-                                                program_list=['panaroo'], container_engine=config.container_engine,
-                                                panaroo_mode=config.core.get('panaroo_mode', 'strict'))
-                    print('----- 2. Parsing Panaroo results -----')
-                    df_panaroo = genome.panaroo_output(output_path, organism_name, core_threshold=min_core_freq/100)
-                    module_tables.append(df_panaroo)
-                    logging.info('Panaroo analysis finished')
-                    print('----- 2. Finished -----')
-                except Exception as e:
-                    record_failure('Panaroo analysis', e)
-            else:
-                logging.info('Panaroo not enabled')
-
-            if config.core['corecruncher']:
-                try:
-                    # Run CoreCruncher
-                    print('----- 2. Running CoreCruncher -----')
-                    logging.info('Starting CoreCruncher analysis')
-                    genome.core_genome_programs(output_path, organism_name, min_core_freq, min_identity, cpus, program_list=['corecruncher'], container_engine=config.container_engine)
-                    # Parse output
-                    print('----- 2. Parsing CoreCruncher results -----')
-                    df_cc = genome.corecruncher_output(output_path, organism_name, core_threshold=min_core_freq,
-                                                      identity=min_identity, cpus=cpus)
-                    module_tables.append(df_cc)
-                    logging.info('CoreCruncher analysis finished')
-                    print('----- 2. Finished -----')
-                except Exception as e:
-                    record_failure('CoreCruncher analysis', e)
-            else:
-                logging.info('CoreCruncher not enabled')
-        except Exception as e:
-            record_failure('core analysis', e)
-    else:
-        logging.info('Core analysis not enabled')
-    
-    return module_tables
 
 def offtarget_module(config, databases_path, output_path, cpus):
     """
@@ -549,208 +776,18 @@ def offtarget_module(config, databases_path, output_path, cpus):
     :param cpus: Number of CPUs to use.
     :return: List of resulting DataFrames.
     """
-
-    module_tables = []
-    organism_name = config.organism['name']
-    
-    # Run OFFTARGETS
-    if config.offtarget:
-        try:
-            offtarget_path = os.path.join(output_path, organism_name, 'offtarget')
-
-            if config.offtarget['human']:
-                try:
-                    print_stylized('HUMAN OFFTARGET')
-
-                    human_blast_output = os.path.join(offtarget_path, 'human_offtarget_blast.tsv')
-                    
-                    if not files.step_completed(human_blast_output):
-                        # Run blastp search
-                        print('-----  Blastp search -----')
-                        offtargets.human_offtarget_blast(databases_path, output_path, organism_name, cpus)
-                        logging.info('Human offtarget blast search finished')
-                    else:
-                        logging.info('Blast with human already done')
-                        print('Blast output file found')
-                        print(human_blast_output)
-
-                    # Parse results
-                    df_human = offtargets.human_offtarget_parse(output_path, organism_name)
-                    module_tables.append(df_human)
-                    logging.info('Human offtarget analysis finished')
-                    print('----- Finished -----')
-                except Exception as e:
-                    record_failure('human offtarget analysis', e)
-            else:
-                logging.info('Human offtarget analysis not enabled')
-
-            if config.offtarget['microbiome']:
-                try:
-
-                    print_stylized('MICROBIOME OFFTARGET')
-
-                    threads_per_genome = config.offtarget.get(
-                        'microbiome_threads_per_genome',
-                        4,
-                    )
-                    for catalogue in config.offtarget["microbiome_catalogues"]:
-                        # Each catalogue on its own: the searches do not depend on each other,
-                        # so a failed one must not skip the catalogues after it.
-                        try:
-                            catalogue_name = catalogue['name']
-                            identity_filter = float(catalogue['identity_filter'])
-                            coverage_filter = float(catalogue['coverage_filter'])
-                            print(f"----- {catalogue_name}: DIAMOND search -----")
-                            offtargets.microbiome_offtarget_blast_species(
-                                databases_path,
-                                output_path,
-                                organism_name,
-                                catalogue_name,
-                                identity_filter,
-                                coverage_filter,
-                                cpus,
-                                threads_per_genome,
-                            )
-                            logging.info(
-                                "%s microbiome search finished with identity=%s and coverage=%s",
-                                catalogue_name,
-                                identity_filter,
-                                coverage_filter,
-                            )
-                            result_tables = offtargets.microbiome_species_parse(
-                                databases_path,
-                                output_path,
-                                organism_name,
-                                catalogue_name,
-                                identity_filter,
-                                coverage_filter,
-                                export_taxonomy_details=True,
-                            )
-                            module_tables.extend(result_tables)
-                            if catalogue_name == "human-gut":
-                                try:
-                                    module_tables.append(offtargets.microbiome_silva_core_parse(
-                                        databases_path, output_path, organism_name,
-                                    ))
-                                except Exception as error:
-                                    record_failure('Silva core annotation', error)
-                                try:
-                                    module_tables.append(offtargets.microbiome_silva_prevalence_parse(
-                                        databases_path, output_path, organism_name,
-                                    ))
-                                except Exception as error:
-                                    record_failure('Silva prevalence annotation', error)
-                        except Exception as error:
-                            name = catalogue.get('name') if isinstance(catalogue, dict) else catalogue
-                            record_failure(f'{name} microbiome offtarget analysis', error)
-                    logging.info('Microbiome offtarget analysis finished')
-                    print('----- Finished -----')
-                            
-                except Exception as e:
-                    record_failure('microbiome offtarget analysis', e)
-            else:
-                logging.info('Microbiome offtarget analysis not enabled')
-            
-            available = {}
-
-            if config.structures and config.offtarget['foldseek_human']:
-                # config.structures only says structures were requested, not that
-                # they were produced. Searching an empty or partial structure set
-                # yields output that looks successful while silently covering
-                # fewer genes, so require real reference structures first.
-                reference_structures = structures.get_all_reference_structures(
-                    output_path, organism_name, path_mode=True
-                )
-                available = {
-                    locus_tag: path for locus_tag, path in (reference_structures or {}).items() if path
-                }
-                total_loci = len(reference_structures or {})
-
-                if not available:
-                    skipped = (
-                        'Foldseek human offtarget skipped: the structures module left no '
-                        'reference structures to search.'
-                    )
-                    record_failure(
-                        'Foldseek human offtarget analysis (no reference structures)',
-                        RuntimeError(skipped),
-                    )
-                elif len(available) < total_loci:
-                    # Partial coverage is legitimate (a gene may have no structure at
-                    # all), but it must be visible rather than inferred from counts.
-                    # print only: stdout is captured into the log, so a paired
-                    # logging call would record the same line twice and echo it to
-                    # the terminal a second time.
-                    print(
-                        f'WARNING: Foldseek will cover {len(available)} of {total_loci} genes; '
-                        f'{total_loci - len(available)} have no reference structure.'
-                    )
-
-            if (config.structures and config.offtarget['foldseek_human']
-                    and available):
-                try:
-                    print_stylized('FOLDSEEK HUMAN OFFTARGET')
-                   
-                    # Run foldseek against human structures
-                    foldseek_mapping = offtargets.run_foldseek_human_structures (databases_path, output_path, organism_name, container_engine=config.container_engine)
-                    logging.info('Foldseek human offtarget search finished')
-                    
-                    # Parse results
-                    results_foldseek_dict = offtargets.foldseek_human_parser (output_path, organism_name, foldseek_mapping)
-                    mapped_dict_foldseek = offtargets.merge_foldseek_data (output_path, organism_name)
-                    final_foldseek_df = offtargets.final_foldseek_structure_table (output_path, organism_name, mapped_dict_foldseek)
-                    module_tables.append(final_foldseek_df)
-
-                    if config.colabfold and config.colabfold.get('colabfold_run_all', False):
-                        foldseek_colab_mapping = offtargets.run_foldseek_human_colabfold_structures(
-                            databases_path,
-                            output_path,
-                            organism_name,
-                            container_engine=config.container_engine
-                        )
-                        logging.info('Foldseek human offtarget search for ColabFold structures finished')
-
-                        results_foldseek_colab_dict = offtargets.foldseek_human_colabfold_parser(
-                            output_path,
-                            organism_name,
-                            foldseek_colab_mapping
-                        )
-                        mapped_dict_foldseek_colab = offtargets.merge_foldseek_colabfold_data(
-                            output_path,
-                            organism_name
-                        )
-                        final_foldseek_colab_df = offtargets.final_foldseek_colabfold_structure_table(
-                            output_path,
-                            organism_name,
-                            mapped_dict_foldseek_colab
-                        )
-                        module_tables.append(final_foldseek_colab_df)
-
-                    # Compare pocket residues after all enabled Foldseek searches
-                    # have written their residue-level alignments.
-                    try:
-                        organism_dir = os.path.join(output_path, organism_name)
-                        foldseek_pocket_alignment.screen_to_tsv(
-                            organism_dir,
-                            os.path.join(databases_path, 'human_structures'),
-                            os.path.join(organism_dir, 'offtarget', 'pocket_human_alignment.tsv'),
-                        )
-                    except Exception as error:
-                        record_failure('Foldseek pocket-human alignment screen', error)
-
-                    logging.info('Foldseek human offtarget analysis finished')
-                    print('----- Finished -----')
-                except Exception as e:
-                    record_failure('Foldseek human offtarget analysis', e)
-            else:
-                logging.info('Foldseek human offtarget analysis not enabled')           
-
-        except Exception as e:
-            record_failure('offtarget analysis', e)
-    else:
+    if not config.offtarget:
         logging.info('Offtarget analysis not enabled')
-    
-    return module_tables
+        return []
+    tables = []
+    try:
+        tables.extend(human_offtarget_step(config, databases_path, output_path, cpus))
+        tables.extend(microbiome_offtarget_step(config, databases_path, output_path, cpus))
+        tables.extend(foldseek_offtarget_step(config, databases_path, output_path, cpus))
+    except Exception as e:
+        record_failure('offtarget analysis', e)
+    return tables
+
 
 def essentiality_module(config, databases_path, output_path, cpus):
     """
@@ -1358,29 +1395,417 @@ def main(config, databases_path, output_path):
         record_failure('metadata loading', e)
 
     # Merge final tables
+    return finish_run(config, output_path, tables, failed_steps())
+
+
+# ---------------------------------------------------------------------------
+# Steps: the units the Nextflow pipeline schedules on its own
+#
+# main() runs every module in one process, one after another. The Nextflow
+# pipeline runs the same work as separate jobs, so independent steps run at the
+# same time and the slow ones are split: one job per batch of genes for
+# structures and pockets, one per GPU model for ColabFold, one per shard of
+# microbiome genomes and one per chunk of the proteome for BLAST. Every job calls
+# `fasttarget.py --step NAME`, which runs the functions main() runs, so the two
+# entry points cannot drift apart.
+#
+# A step writes its tables (pickled, so the merge sees exactly the DataFrames
+# main() would have merged) and a status file with the failures it recorded. The
+# merge step reads them all and finishes the run as main() does.
+
+STEP_ORDER = [
+    'metabolism_ptools', 'metabolism_sbml', 'metabolism_annotation', 'metabolism_eggnog',
+    'structures', 'alphafill', 'chembl', 'bindingdb',
+    'roary', 'panaroo', 'corecruncher',
+    'human_offtarget', 'microbiome', 'foldseek',
+    'deg', 'psortb', 'metadata',
+]
+"""Order of the tables in the final merge: the order main() collects them in."""
+
+BLAST_TARGETS = {
+    # target: (failure name, output path, search function)
+    'human': ('human offtarget analysis', offtargets.human_offtarget_blast_output,
+              offtargets.human_offtarget_blast),
+    'deg': ('essentiality analysis', essentiality.deg_blast_output, essentiality.essential_deg_blast),
+}
+
+
+class StepContext:
+    """What every step needs: the validated configuration, the paths and its CPUs."""
+
+    def __init__(self, config, databases_path, output_path, cpus, sequences_per_chunk=500,
+                 genomes_per_shard=250):
+        self.config = config
+        self.databases_path = databases_path
+        self.output_path = output_path
+        self.cpus = cpus
+        self.sequences_per_chunk = sequences_per_chunk
+        self.genomes_per_shard = genomes_per_shard
+        self.organism = config.organism['name']
+
+
+class StepResult:
+    """Tables for the merge, items for the jobs that follow, and whether later steps must stop."""
+
+    def __init__(self, tables=None, items=None, blocking_failure=None):
+        self.tables = tables or []
+        self.items = items or {}
+        self.blocking_failure = blocking_failure
+
+
+def _loci(item):
+    return [locus for locus in (item or '').split(',') if locus]
+
+
+def _blocking(name, function):
+    """Run a step whose failure must stop the steps that depend on it, recording it as name."""
+    before = len(_failed_steps)
+    try:
+        result = function()
+    except Exception as error:
+        record_failure(name, error)
+        result = StepResult()
+    if len(_failed_steps) > before:
+        result.blocking_failure = name
+    return result
+
+
+def _structures_prepare(ctx, item):
+    if not ctx.config.structures:
+        return StepResult(items={'items': []})
+    def run():
+        print_stylized('STRUCTURES')
+        settings = structure_settings(ctx.config, ctx.cpus)
+        return StepResult(items={'items': structures.structures_prepare(ctx.output_path, ctx.organism, settings)})
+    return _blocking('structures analysis', run)
+
+
+def _structures_locus(ctx, item):
+    def run():
+        settings = structure_settings(ctx.config, ctx.cpus)
+        strain_map = structures.structures_strain_mapping(ctx.output_path, ctx.organism, settings)
+        changed = [locus for locus in _loci(item)
+                   if structures.structures_locus(ctx.output_path, ctx.organism, locus, settings, strain_map)]
+        print(f'Reference re-selected for {len(changed)} genes')
+        return StepResult()
+    return _blocking('structures analysis', run)
+
+
+def _structures_colabfold_plan(ctx, item):
+    """Split the genes into those needing a new ColabFold model (one GPU job each) and the rest."""
+    def run():
+        settings = structure_settings(ctx.config, ctx.cpus)
+        loci = _loci(item)
+        if not settings['colabfold']:
+            return StepResult(items={'gpu': [], 'cpu': loci})
+        pending = [locus for locus in loci
+                   if structures.colabfold_pending(ctx.output_path, ctx.organism, locus, settings)]
+        return StepResult(items={'gpu': pending, 'cpu': [locus for locus in loci if locus not in pending]})
+    return _blocking('structures analysis', run)
+
+
+def _structures_colabfold(ctx, item):
+    def run():
+        settings = structure_settings(ctx.config, ctx.cpus)
+        if settings['colabfold']:
+            mapping = structures.structures_uniprot_mapping(ctx.output_path, ctx.organism)
+            for locus in _loci(item):
+                structures.structures_colabfold_locus(ctx.output_path, ctx.organism, locus, settings, mapping)
+        return StepResult()
+    return _blocking('structures analysis', run)
+
+
+def _structures_pockets(ctx, item):
+    def run():
+        settings = structure_settings(ctx.config, ctx.cpus)
+        for locus in _loci(item):
+            structures.structures_pockets_locus(ctx.output_path, ctx.organism, locus, settings, ctx.cpus)
+        return StepResult()
+    return _blocking('structures analysis', run)
+
+
+def _structures(ctx, item):
+    if not ctx.config.structures:
+        return StepResult()
+    try:
+        settings = structure_settings(ctx.config, ctx.cpus)
+        return StepResult([structures.structures_finish(ctx.output_path, ctx.organism, settings)])
+    except Exception as error:
+        record_failure('structures analysis', error)
+        return StepResult()
+
+
+def _core_prepare(ctx, item):
+    # core_prepare_step records its own failure as 'core analysis'; _blocking turns
+    # it into a stop for the programs that would compare the missing cohort.
+    return _blocking('core analysis', lambda: (core_prepare_step(ctx.config, ctx.output_path, ctx.cpus),
+                                               StepResult())[1])
+
+
+def _blast_target(item):
+    target = (item or '').split(':', 1)[0]
+    if target not in BLAST_TARGETS:
+        raise ValueError(f'Unknown BLAST target {target!r}; expected one of {sorted(BLAST_TARGETS)}')
+    return target
+
+
+def _blast_enabled(ctx, target):
+    if target == 'human':
+        return bool(ctx.config.offtarget and ctx.config.offtarget['human'])
+    return bool(ctx.config.deg)
+
+
+def _blast_chunk_dir(ctx, target):
+    name, output_of, _ = BLAST_TARGETS[target]
+    return os.path.join(os.path.dirname(output_of(ctx.output_path, ctx.organism)), f'{target}_blast_chunks')
+
+
+def _blast_split(ctx, item):
+    """Split the proteome into chunks for a BLAST target, unless its search already finished."""
+    target = _blast_target(item)
+    name, output_of, _ = BLAST_TARGETS[target]
+    def run():
+        output = output_of(ctx.output_path, ctx.organism)
+        if not _blast_enabled(ctx, target):
+            return StepResult(items={'items': []})
+        if files.step_completed(output):
+            print(f'BLAST output found, not searched again: {output}')
+            return StepResult(items={'items': []})
+        os.makedirs(os.path.dirname(output), exist_ok=True)
+        proteome = os.path.join(ctx.output_path, ctx.organism, 'genome', f'{ctx.organism}.faa')
+        chunks = programs.split_fasta(proteome, _blast_chunk_dir(ctx, target), ctx.sequences_per_chunk)
+        print(f'{target}: {len(chunks)} BLAST chunk(s) of at most {ctx.sequences_per_chunk} proteins')
+        return StepResult(items={'items': [f'{target}:{chunk}' for chunk in chunks]})
+    return _blocking(name, run)
+
+
+def _blast_chunk(ctx, item):
+    target = _blast_target(item)
+    name, _, search = BLAST_TARGETS[target]
+    chunk = item.split(':', 1)[1]
+    def run():
+        output = os.path.splitext(chunk)[0] + '.tsv'
+        if not files.step_completed(output):
+            search(ctx.databases_path, ctx.output_path, ctx.organism, ctx.cpus, query=chunk, output=output)
+        return StepResult()
+    return _blocking(name, run)
+
+
+def _blast_join(ctx, item):
+    target = _blast_target(item)
+    name, output_of, _ = BLAST_TARGETS[target]
+    def run():
+        output = output_of(ctx.output_path, ctx.organism)
+        if not _blast_enabled(ctx, target):
+            return StepResult()
+        chunk_dir = _blast_chunk_dir(ctx, target)
+        chunks = sorted(entry for entry in os.listdir(chunk_dir)
+                        if entry.startswith('chunk_') and entry.endswith('.faa')) if os.path.isdir(chunk_dir) else []
+        if not chunks:
+            if not files.step_completed(output):
+                raise RuntimeError(f'No BLAST chunks and no finished output for {target}: {output}')
+            return StepResult()
+        programs.join_blast_chunks([os.path.join(chunk_dir, os.path.splitext(chunk)[0] + '.tsv')
+                                    for chunk in chunks], output)
+        shutil.rmtree(chunk_dir)
+        return StepResult()
+    return _blocking(name, run)
+
+
+def _catalogue(ctx, index):
+    catalogue = ctx.config.offtarget['microbiome_catalogues'][int(index)]
+    return (catalogue['name'], float(catalogue['identity_filter']), float(catalogue['coverage_filter']),
+            f'{microbiome_catalogue_name(catalogue)} microbiome offtarget analysis')
+
+
+def _microbiome_plan(ctx, item):
+    """
+    One item per shard of a catalogue's genomes still to search (none when consolidated).
+
+    Without an item, plans every configured catalogue and also lists their
+    indexes (catalogues.txt), so the pipeline runs one microbiome step for each.
+    """
+    if item is None:
+        if not ctx.config.offtarget or not ctx.config.offtarget['microbiome']:
+            return StepResult(items={'items': [], 'catalogues': []})
+        indexes = list(range(len(ctx.config.offtarget['microbiome_catalogues'])))
+        planned = [_microbiome_plan(ctx, str(index)) for index in indexes]
+        # A catalogue that cannot be planned is left out (its failure is recorded),
+        # without stopping the others: they do not depend on each other.
+        return StepResult(items={'items': [shard for plan in planned for shard in plan.items.get('items', [])],
+                                 'catalogues': [str(index) for index, plan in zip(indexes, planned)
+                                                if not plan.blocking_failure]})
+    index = int(item)
+    def run():
+        name, identity, coverage, _ = _catalogue(ctx, index)
+        shards = offtargets.microbiome_search_shard_count(ctx.databases_path, ctx.output_path, ctx.organism,
+                                                          name, identity, coverage, ctx.genomes_per_shard)
+        print(f'{name}: {shards} search shard(s) of at most {ctx.genomes_per_shard} genomes')
+        return StepResult(items={'items': [f'{index}:{shard}:{shards}' for shard in range(shards)]})
+    return _blocking(_catalogue_failure(ctx, index), run)
+
+
+def _catalogue_failure(ctx, index):
+    try:
+        return _catalogue(ctx, index)[3]
+    except Exception:
+        return 'microbiome offtarget analysis'
+
+
+def _microbiome_shard(ctx, item):
+    index, shard, shards = (int(part) for part in item.split(':'))
+    def run():
+        name, identity, coverage, _ = _catalogue(ctx, index)
+        offtargets.microbiome_search_shard(
+            ctx.databases_path, ctx.output_path, ctx.organism, name, identity, coverage, shard, shards,
+            ctx.cpus, ctx.config.offtarget.get('microbiome_threads_per_genome', 4))
+        return StepResult()
+    return _blocking(_catalogue_failure(ctx, index), run)
+
+
+def _microbiome(ctx, item):
+    if not ctx.config.offtarget or not ctx.config.offtarget['microbiome']:
+        return StepResult()
+    index = int(item)
+    if index == 0:
+        print_stylized('MICROBIOME OFFTARGET')
+    return StepResult(microbiome_catalogue_step(ctx.config, ctx.databases_path, ctx.output_path, ctx.cpus, index))
+
+
+STEPS = {
+    'genome': lambda ctx, item: (prepare_genome_files(ctx.config, ctx.output_path), StepResult())[1],
+    'metabolism_ptools': lambda ctx, item: StepResult(metabolism_ptools_step(ctx.config, ctx.output_path)),
+    'metabolism_sbml': lambda ctx, item: StepResult(metabolism_sbml_step(ctx.config, ctx.output_path)),
+    'metabolism_annotation': lambda ctx, item: StepResult(metabolism_annotation_step(ctx.config, ctx.output_path)),
+    'metabolism_eggnog': lambda ctx, item: StepResult(metabolism_eggnog_step(ctx.config, ctx.output_path)),
+    'structures_prepare': _structures_prepare,
+    'structures_locus': _structures_locus,
+    'structures_colabfold_plan': _structures_colabfold_plan,
+    'structures_colabfold': _structures_colabfold,
+    'structures_pockets': _structures_pockets,
+    'structures': _structures,
+    'alphafill': lambda ctx, item: StepResult(alphafill_step(ctx.config, ctx.output_path, ctx.cpus)),
+    'chembl': lambda ctx, item: StepResult(ligand_source_step(ctx.config, 'chembl', ctx.output_path, ctx.cpus, ctx.databases_path)),
+    'bindingdb': lambda ctx, item: StepResult(ligand_source_step(ctx.config, 'bindingdb', ctx.output_path, ctx.cpus, ctx.databases_path)),
+    'core_prepare': _core_prepare,
+    'roary': lambda ctx, item: StepResult(core_program_step(ctx.config, 'roary', ctx.output_path, ctx.cpus)),
+    'panaroo': lambda ctx, item: StepResult(core_program_step(ctx.config, 'panaroo', ctx.output_path, ctx.cpus)),
+    'corecruncher': lambda ctx, item: StepResult(core_program_step(ctx.config, 'corecruncher', ctx.output_path, ctx.cpus)),
+    'blast_split': _blast_split,
+    'blast_chunk': _blast_chunk,
+    'blast_join': _blast_join,
+    'human_offtarget': lambda ctx, item: StepResult(human_offtarget_step(ctx.config, ctx.databases_path, ctx.output_path, ctx.cpus)),
+    'microbiome_plan': _microbiome_plan,
+    'microbiome_shard': _microbiome_shard,
+    'microbiome': _microbiome,
+    'foldseek': lambda ctx, item: StepResult(foldseek_offtarget_step(ctx.config, ctx.databases_path, ctx.output_path, ctx.cpus)),
+    'deg': lambda ctx, item: StepResult(essentiality_module(ctx.config, ctx.databases_path, ctx.output_path, ctx.cpus)),
+    'psortb': lambda ctx, item: StepResult(localization_module(ctx.config, ctx.output_path)),
+    'metadata': lambda ctx, item: StepResult(metadata_loading(ctx.config, ctx.output_path)),
+}
+
+
+def _status_name(step, item):
+    import hashlib
+    digest = hashlib.sha1((item or '').encode()).hexdigest()[:12]
+    return f'status_{step}_{digest}.json'
+
+
+def run_step(ctx, step, item=None, after=(), tables_dir='.'):
+    """
+    Run one step and write what the jobs after it need into tables_dir.
+
+    Written files: status_<step>_<item hash>.json (step, item, failures, whether
+    later steps must stop); <order>_<item>_<n>.pkl for each table; <name>.txt with
+    one item per line for each list of items the step plans.
+
+    :param after: Status files of the steps this one depends on. When any of them
+        failed in a way that stops its dependants (the structures could not be
+        mapped, the core cohort could not be selected, a BLAST chunk failed), this
+        step does nothing and passes that on.
+    :return: The StepResult.
+    """
+    import json
+    reset_failed_steps()
+    blocked = None
+    for path in after:
+        with open(path) as handle:
+            upstream = json.load(handle)
+        if upstream.get('blocking'):
+            blocked = upstream.get('blocking')
+            break
+    if blocked:
+        print(f'Skipping {step}: {blocked} failed earlier.')
+        result = StepResult(blocking_failure=blocked)
+    else:
+        if step not in STEPS:
+            raise ValueError(f'Unknown step {step!r}; expected one of {sorted(STEPS)}')
+        result = STEPS[step](ctx, item)
+
+    os.makedirs(tables_dir, exist_ok=True)
+    if step in STEP_ORDER:
+        order = STEP_ORDER.index(step)
+        sub = int(item) if step == 'microbiome' else 0
+        for number, table in enumerate(result.tables):
+            if table is not None:
+                table.to_pickle(os.path.join(tables_dir, f'{order:03d}_{sub:03d}_{number:03d}.pkl'))
+    for name, values in result.items.items():
+        with open(os.path.join(tables_dir, f'{name}.txt'), 'w') as handle:
+            handle.writelines(f'{value}\n' for value in values)
+    status = {'step': step, 'item': item, 'order': STEP_ORDER.index(step) if step in STEP_ORDER else -1,
+              'failed': [] if blocked else failed_steps(), 'blocking': result.blocking_failure}
+    with open(os.path.join(tables_dir, _status_name(step, item)), 'w') as handle:
+        json.dump(status, handle, indent=2)
+    return result
+
+
+def merge_step(config, output_path, tables_dir='.'):
+    """
+    Finish a run whose steps ran as separate jobs: merge their tables in the
+    order main() collects them and report every failure they recorded.
+
+    :return: (results DataFrame or None, list of failed steps).
+    """
+    import glob
+    import json
+    tables = [pd.read_pickle(path) for path in sorted(glob.glob(os.path.join(tables_dir, '[0-9]*_*_*.pkl')))]
+    statuses = []
+    for path in glob.glob(os.path.join(tables_dir, 'status_*.json')):
+        with open(path) as handle:
+            statuses.append(json.load(handle))
+    statuses.sort(key=lambda status: (status.get('order', -1), str(status.get('item'))))
+    failures = list(dict.fromkeys(name for status in statuses for name in status.get('failed', [])))
+    return finish_run(config, output_path, tables, failures), failures
+
+
+def finish_run(config, output_path, tables, failures):
+    """Merge the tables, print the summary and the failed steps. Shared by main() and merge_step()."""
     logging.info(f'Total tables collected: {len(tables)}')
 
     results = merge_final_tables(config, output_path, tables)
 
-
     print_run_summary(config, results)
 
-    errors = failed_steps()
-    if errors:
+    if failures:
         # The tables above are still written, but the run is not a success: say so
         # loudly here and let the caller exit non-zero.
-        logging.error(f'Steps with errors ({len(errors)}): {", ".join(errors)}')
+        logging.error(f'Steps with errors ({len(failures)}): {", ".join(failures)}')
         print('------------------------------------- FINISHED WITH ERRORS ----------------------')
-        for step in errors:
+        for step in failures:
             print(f'  FAILED: {step}')
-        print(f'Results are incomplete: {len(errors)} step(s) failed. See the log for tracebacks.')
+        print(f'Results are incomplete: {len(failures)} step(s) failed. See the log for tracebacks.')
     else:
         print('------------------------------------- FINISHED ----------------------------------------')
 
     return results
 
-if __name__ == "__main__":
 
+def cli(argv=None):
+    """
+    Command line: the whole run, or one step of it with --step.
+
+    :return: Exit status: 1 when a step failed, 0 otherwise.
+    """
     base_path = os.path.dirname(os.path.abspath(__file__))
 
     databases_default_path = os.path.join(base_path, 'databases')
@@ -1394,21 +1819,64 @@ if __name__ == "__main__":
                         choices=['DEBUG', 'INFO', 'WARNING', 'ERROR'],
                         help='Detail recorded in the log. DEBUG adds every command '
                              'run and its output, which is large but complete.')
+    steps = parser.add_argument_group(
+        'single step', 'Used by the Nextflow pipeline, which runs each step as its own job.')
+    steps.add_argument('--step', choices=sorted([*STEPS, 'merge']),
+                       help='Run only this step (see STEPS in fasttarget.py), or merge the steps run before.')
+    steps.add_argument('--item', default=None,
+                       help='What the step works on: comma-separated locus tags, a catalogue index, '
+                            'a BLAST target or chunk, a microbiome shard.')
+    steps.add_argument('--after', nargs='*', default=[],
+                       help='Status files of the steps this one depends on.')
+    steps.add_argument('--cpus', type=int, default=None,
+                       help='CPUs for this step; defaults to cpus in the configuration.')
+    steps.add_argument('--run_dir', default=None,
+                       help='Directory the configuration paths are relative to (where the run was launched).')
+    steps.add_argument('--tables_dir', default='.',
+                       help='Where the step writes its tables and status, or the merge reads them.')
+    steps.add_argument('--sequences_per_chunk', type=int, default=500,
+                       help='Proteins per BLAST chunk (blast_split).')
+    steps.add_argument('--genomes_per_shard', type=int, default=250,
+                       help='Microbiome genomes per search shard (microbiome_plan).')
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+
+    # Resolved before moving to run_dir: the step's files go to the job directory.
+    tables_dir = os.path.abspath(args.tables_dir)
+    config_file = os.path.abspath(args.config_file)
+    after = [os.path.abspath(path) for path in args.after]
+    if args.run_dir:
+        os.chdir(args.run_dir)
 
     # Configure logging here rather than on import, so importing this module or
     # anything in ftscripts does not create a log file or take over the process
     # streams. Done before the config is read, so validation errors are logged.
     setup_logging(level=getattr(logging, args.log_level))
 
-    config = configuration.get_config(args.config_file)
+    config = configuration.get_config(config_file)
+
+    if args.step is None:
+        main(config, args.databases_path, args.output_path)
+        # Exit non-zero when any step failed, so wrappers and CI can tell a partial
+        # run from a clean one. Outputs produced by the steps that did succeed are
+        # already written at this point.
+        return 1 if failed_steps() else 0
+
+    if args.step == 'merge':
+        _, failures = merge_step(config, args.output_path, tables_dir)
+        return 1 if failures else 0
+
+    cpus = args.cpus or (config.cpus if isinstance(config.cpus, int) else multiprocessing.cpu_count())
+    organism_dir = os.path.join(args.output_path, config.organism['name'])
+    if args.step != 'genome' and os.path.isdir(organism_dir):
+        files.enable_hash_cache(os.path.join(organism_dir, '.sha256_cache.json'))
+    ctx = StepContext(config, args.databases_path, args.output_path, cpus,
+                      sequences_per_chunk=args.sequences_per_chunk, genomes_per_shard=args.genomes_per_shard)
+    # A step reports its failures in its status file and exits 0, so the steps
+    # that do not depend on it still run, as in main(); the merge exits 1.
+    run_step(ctx, args.step, args.item, after, tables_dir)
+    return 0
 
 
-    main(config, args.databases_path, args.output_path)
-
-    # Exit non-zero when any step failed, so wrappers and CI can tell a partial
-    # run from a clean one. Outputs produced by the steps that did succeed are
-    # already written at this point.
-    if failed_steps():
-        sys.exit(1)
+if __name__ == "__main__":
+    sys.exit(cli())

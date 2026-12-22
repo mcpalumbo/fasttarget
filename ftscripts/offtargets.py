@@ -5,6 +5,7 @@ from ftscripts.microbiome_catalogues import (
     catalogue_species_path,
     get_catalogue,
 )
+import math
 import os
 from pathlib import Path
 import json
@@ -1074,7 +1075,13 @@ def _warn_incomplete_microbiome_catalogue(
         )
 
 
-def human_offtarget_blast (databases_path, output_path, organism_name, cpus=multiprocessing.cpu_count()):
+def human_offtarget_blast_output(output_path, organism_name):
+    """Path of the BLASTP output against the human proteome."""
+    return os.path.join(output_path, organism_name, 'offtarget', 'human_offtarget_blast.tsv')
+
+
+def human_offtarget_blast (databases_path, output_path, organism_name, cpus=multiprocessing.cpu_count(),
+                           query=None, output=None):
 
     """
     Runs NCBI BLASTP against the human proteome.
@@ -1086,6 +1093,9 @@ def human_offtarget_blast (databases_path, output_path, organism_name, cpus=mult
     :param output_path: Directory of the organism output.
     :param organism_name: Name of the organism.
     :param cpus: Number of threads (CPUs) to use in the blast search.
+    :param query: Protein FASTA to search instead of the whole proteome (one chunk
+        of it, in the Nextflow pipeline).
+    :param output: Output path for that query; defaults to human_offtarget_blast_output.
     
     """
 
@@ -1094,10 +1104,9 @@ def human_offtarget_blast (databases_path, output_path, organism_name, cpus=mult
 
     #Organism files
     organism_path = os.path.join(output_path, organism_name)
-    organism_prot_seq_path = os.path.join(organism_path, f'genome/{organism_name}.faa')
+    organism_prot_seq_path = query or os.path.join(organism_path, f'genome/{organism_name}.faa')
 
-    offtarget_path = os.path.join(organism_path, 'offtarget')
-    blast_output_path = os.path.join(offtarget_path, 'human_offtarget_blast.tsv')
+    blast_output_path = output or human_offtarget_blast_output(output_path, organism_name)
 
     programs.run_blastp(
         blastdb= humanprot_index_path,
@@ -1136,6 +1145,37 @@ def microbiome_offtarget_blast_species(
     :param threads_per_genome: Maximum DIAMOND threads assigned to each genome.
     """
 
+    plan = microbiome_search_plan(databases_path, output_path, organism_name, catalogue_name,
+                                  identity_filter, coverage_filter)
+    if plan is None:
+        return []
+    query_faa, searches = plan
+    results = run_microbiome_searches(searches, query_faa, catalogue_name, identity_filter,
+                                      coverage_filter, cpus, threads_per_genome)
+    if len(results) != len(searches):
+        raise RuntimeError(
+            f"{catalogue_name} search accounting mismatch: received "
+            f"{len(results)} results for {len(searches)} indexed genomes."
+        )
+    consolidate_microbiome_hits(
+        databases_path,
+        output_path,
+        organism_name,
+        catalogue_name,
+        identity_filter,
+        coverage_filter,
+    )
+    return results
+
+
+def microbiome_search_plan(databases_path, output_path, organism_name, catalogue_name,
+                           identity_filter, coverage_filter):
+    """
+    The DIAMOND searches a microbiome catalogue needs, one per indexed genome.
+
+    :return: (query FASTA, [(genome id, DIAMOND database, output file), ...]) in
+        a fixed order, or None when compatible consolidated results already exist.
+    """
     catalogue = get_catalogue(catalogue_name)
     expected_genomes = catalogue["number_of_species"]
     species_databases_path = catalogue_species_path(databases_path, catalogue_name)
@@ -1151,13 +1191,10 @@ def microbiome_offtarget_blast_species(
             f"Compatible consolidated {catalogue_name} results already exist; "
             "skipping DIAMOND searches."
         )
-        return []
+        return None
 
-    # Path to organism proteome (.faa file)
     organism_path = os.path.join(output_path, organism_name)
     organism_prot_seq_path = os.path.join(organism_path, "genome", f"{organism_name}.faa")
-
-    # Output folder
     offtarget_path = os.path.join(
         organism_path,
         "offtarget",
@@ -1178,30 +1215,74 @@ def microbiome_offtarget_blast_species(
         genome_dirs,
         indexed_genomes,
     )
-
     if not indexed_genomes:
         raise RuntimeError(
             f"No indexed microbiome genomes were found in {species_databases_path}."
         )
 
     result_suffix = microbiome_result_suffix(identity_filter, coverage_filter)
+    searches = []
+    for genome_dir in sorted(indexed_genomes):
+        genome_path = os.path.join(species_databases_path, genome_dir)
+        blast_output_path = os.path.join(offtarget_path, f"{genome_dir}{result_suffix}")
+        genome_db = os.path.join(genome_path, f'{genome_dir}_DB')
+        searches.append((genome_dir, genome_db, blast_output_path))
+    return organism_prot_seq_path, searches
+
+
+def microbiome_search_shard(databases_path, output_path, organism_name, catalogue_name,
+                            identity_filter, coverage_filter, shard, shards,
+                            cpus=multiprocessing.cpu_count(), threads_per_genome=4):
+    """
+    Run one share of a catalogue's DIAMOND searches: every genome whose position in
+    the plan is shard modulo shards.
+
+    The Nextflow pipeline runs the shards as separate jobs. The step that follows
+    (microbiome_offtarget_blast_species) finds every per-genome result already
+    written, skips those searches and consolidates.
+
+    :return: List of GenomeSearchResult for this shard; empty when the catalogue
+        is already consolidated.
+    """
+    if not 0 <= int(shard) < int(shards):
+        raise ValueError(f'Shard {shard} is outside 0..{int(shards) - 1}')
+    plan = microbiome_search_plan(databases_path, output_path, organism_name, catalogue_name,
+                                  identity_filter, coverage_filter)
+    if plan is None:
+        return []
+    query_faa, searches = plan
+    return run_microbiome_searches(searches[int(shard)::int(shards)], query_faa, catalogue_name,
+                                   identity_filter, coverage_filter, cpus, threads_per_genome)
+
+
+def microbiome_search_shard_count(databases_path, output_path, organism_name, catalogue_name,
+                                  identity_filter, coverage_filter, genomes_per_shard):
+    """Number of shards that keep each shard at or under genomes_per_shard searches (0 when consolidated)."""
+    plan = microbiome_search_plan(databases_path, output_path, organism_name, catalogue_name,
+                                  identity_filter, coverage_filter)
+    if plan is None:
+        return 0
+    return max(1, math.ceil(len(plan[1]) / max(1, int(genomes_per_shard))))
+
+
+def run_microbiome_searches(searches, query_faa, catalogue_name, identity_filter, coverage_filter,
+                            cpus=multiprocessing.cpu_count(), threads_per_genome=4):
+    """
+    Run DIAMOND searches concurrently within the CPU budget.
+
+    :param searches: (genome id, DIAMOND database, output file) tuples.
+    :return: List of GenomeSearchResult, one per search.
+    :raises RuntimeError: On a systemic failure or any failed search.
+    """
     available_cpus = _available_cpus()
     cpu_budget = max(1, min(int(cpus), available_cpus))
     genome_threads = max(1, min(int(threads_per_genome), cpu_budget))
     parallel_genomes = max(1, cpu_budget // genome_threads)
-
     print(
         f"{catalogue_name}: {parallel_genomes} concurrent searches, "
         f"{genome_threads} DIAMOND threads per genome "
         f"({cpu_budget} CPUs available to this module)."
     )
-
-    search_arguments = []
-    for genome_dir in sorted(indexed_genomes):
-        genome_path = os.path.join(species_databases_path, genome_dir)
-        blast_output_path = os.path.join(offtarget_path, f"{genome_dir}{result_suffix}")
-        genome_db = os.path.join(genome_path, f'{genome_dir}_DB')
-        search_arguments.append((genome_dir, genome_db, blast_output_path))
 
     results = []
     systemic_failure = None
@@ -1212,13 +1293,13 @@ def microbiome_offtarget_blast_species(
                 search_one_genome,
                 genome_id,
                 genome_db,
-                organism_prot_seq_path,
+                query_faa,
                 blast_output_path,
                 identity_filter,
                 coverage_filter,
                 genome_threads,
             ): genome_id
-            for genome_id, genome_db, blast_output_path in search_arguments
+            for genome_id, genome_db, blast_output_path in searches
         }
         for future in tqdm(
             as_completed(futures),
@@ -1250,7 +1331,6 @@ def microbiome_offtarget_blast_species(
         f"{catalogue_name} search summary: {status_counts['success']} completed, "
         f"{status_counts['skipped']} skipped, {status_counts['error']} failed."
     )
-
     failed = [result for result in results if result.status == "error"]
     if failed:
         examples = "; ".join(
@@ -1260,22 +1340,8 @@ def microbiome_offtarget_blast_species(
         raise RuntimeError(
             f"{len(failed)} {catalogue_name} DIAMOND searches failed. {examples}"
         )
-
-    if len(results) != len(indexed_genomes):
-        raise RuntimeError(
-            f"{catalogue_name} search accounting mismatch: received "
-            f"{len(results)} results for {len(indexed_genomes)} indexed genomes."
-        )
-
-    consolidate_microbiome_hits(
-        databases_path,
-        output_path,
-        organism_name,
-        catalogue_name,
-        identity_filter,
-        coverage_filter,
-    )
     return results
+
 
 def microbiome_offtarget_blast_allproteins (databases_path, output_path, organism_name, cpus=multiprocessing.cpu_count()):
 

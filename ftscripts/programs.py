@@ -589,6 +589,67 @@ def run_blastp(blastdb, query, output, evalue='1e-5', max_hsps='1', outfmt='6', 
     else:
         logging.error(f"Query file '{query}' not found.")
 
+def split_fasta(fasta, out_dir, sequences_per_chunk):
+    """
+    Split a FASTA file into consecutive chunks of at most sequences_per_chunk records.
+
+    Records keep their order and their exact text, so searching the chunks and
+    joining the outputs in order (join_blast_chunks) gives the same tabular output
+    as one search over the whole file: BLAST and DIAMOND score each query alone.
+
+    :param fasta: Input FASTA path.
+    :param out_dir: Directory for the chunks (chunk_0000.faa, chunk_0001.faa, ...).
+    :param sequences_per_chunk: Maximum records per chunk.
+    :return: Chunk paths, in order.
+    """
+    size = int(sequences_per_chunk)
+    if size < 1:
+        raise ValueError('sequences_per_chunk must be at least 1')
+    os.makedirs(out_dir, exist_ok=True)
+    for stale in os.listdir(out_dir):
+        if stale.startswith('chunk_') and stale.endswith('.faa'):
+            os.remove(os.path.join(out_dir, stale))
+    chunks, handle, count = [], None, 0
+    with open(fasta) as source:
+        for line in source:
+            if line.startswith('>'):
+                if handle is None or count == size:
+                    if handle is not None:
+                        handle.close()
+                    chunks.append(os.path.join(out_dir, f'chunk_{len(chunks):04d}.faa'))
+                    handle = open(chunks[-1], 'w')
+                    count = 0
+                count += 1
+            if handle is not None:
+                handle.write(line)
+    if handle is not None:
+        handle.close()
+    return chunks
+
+
+def join_blast_chunks(chunk_outputs, output):
+    """
+    Concatenate the tabular outputs of chunk searches, in chunk order, into output.
+
+    Every chunk must have finished (its completion marker exists): a missing one
+    would silently drop the hits of its queries. The joined file is written
+    atomically and marked complete, as run_blastp marks a single search.
+
+    :param chunk_outputs: Output paths of the chunk searches, in chunk order.
+    :param output: Path of the joined output.
+    """
+    missing = [path for path in chunk_outputs if not files.step_completed(path)]
+    if missing:
+        raise RuntimeError(f'{len(missing)} BLAST chunk(s) did not finish, e.g. {missing[0]}')
+    temporary = f'{output}.tmp'
+    with open(temporary, 'w') as joined:
+        for path in chunk_outputs:
+            with open(path) as part:
+                shutil.copyfileobj(part, joined)
+    os.replace(temporary, output)
+    files.mark_complete(output)
+
+
 def run_makeblastdb(input, output, title, dbtype, taxid=None):
 
     """
