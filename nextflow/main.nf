@@ -25,16 +25,24 @@ def helpMessage() {
       --databases_path      Databases directory (default: ../databases)
       --output_path         Output directory (default: ../organism)
       --python              Python of the fasttarget environment (default: python)
-      --structures_loci_per_job, --blast_sequences_per_chunk, --microbiome_genomes_per_job
+      --job_cpus, --job_memory, --job_time, --job_gpus
+                            What each job asks for (default CPUs: 'cpus' in the YAML)
+      --max_jobs            Jobs at the same time (slurm profile: 50)
+      --structures_loci_per_job, --colabfold_loci_per_job, --blast_sequences_per_chunk,
+      --microbiome_genomes_per_job
                             How the work is split (see nextflow.config)
 
     Profiles:
-      -profile slurm        Run on SLURM (ColabFold jobs go to the GPU queue)
+      -profile slurm        Run on SLURM, 1-CPU steps on the Nextflow node; to stay on a
+                            few nodes use nextflow/slurm_launch.sh with NODES
+      --queue, --gpu_queue, --exclude_nodes, --gpu_exclude_nodes, --cluster_options
+                            Cluster settings (see the README)
       -profile sge          Run on SGE
       -profile pbs          Run on PBS
 
     Example:
-      nextflow run main.nf --config_file ../config.yml -profile slurm -resume
+      NODES=node1,node2 sbatch -w node1 nextflow/slurm_launch.sh config.yml /path/to/output \\
+          --job_cpus 4 --job_memory 16.GB
 
     """.stripIndent()
 }
@@ -49,6 +57,15 @@ if (params.help) {
 if (!params.config_file) {
     log.error "ERROR: --config_file is required"
     exit 1
+}
+
+// A value that starts with -- must be given with '=' (--cluster_options='--account=lab'):
+// otherwise Nextflow reads it as a flag and the parameter becomes true.
+['queue', 'gpu_queue', 'cluster_options', 'gpu_cluster_options', 'exclude_nodes', 'gpu_exclude_nodes'].each { name ->
+    if (params[name] instanceof Boolean) {
+        log.error "ERROR: --${name} needs a value; when it starts with --, write --${name}='...'"
+        exit 1
+    }
 }
 
 // Import workflows

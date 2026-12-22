@@ -10,9 +10,10 @@
  * The step is the same code main() runs in the standalone pipeline (see STEPS in
  * fasttarget.py), so the two cannot give different results. Nextflow only decides
  * what runs at the same time and with which resources: a step for each module,
- * one job per batch of genes for structures and pockets, one GPU job per
- * ColabFold model, one job per shard of microbiome genomes and per chunk of the
- * proteome for BLAST.
+ * one job per batch of genes for structures and pockets, GPU jobs for the genes
+ * that need a ColabFold model, one job per shard of microbiome genomes and per
+ * chunk of the proteome for BLAST. Inside a job the step works on several genes,
+ * genomes or GPUs at once, with the CPUs and GPUs the job asked for.
  *
  * Each job writes, in its work directory:
  *   status_<step>_<hash>.json  the failures it recorded, and whether the steps
@@ -25,7 +26,7 @@
  * it still run; MERGE reports every failure and exits 1, as fasttarget.py does.
  */
 
-def fasttargetCommand(step, item, after, cpus) {
+def fasttargetCommand(step, item, after, cpus, gpus = 1) {
     def itemArg = item ? "--item '${item}'" : ''
     def afterArg = after ? "--after ${after instanceof List ? after.join(' ') : after}" : ''
     """
@@ -39,10 +40,18 @@ def fasttargetCommand(step, item, after, cpus) {
         --step ${step} ${itemArg} ${afterArg} \\
         --cpus ${cpus} \\
         --sequences_per_chunk ${params.blast_sequences_per_chunk} \\
-        --genomes_per_shard ${params.microbiome_genomes_per_job}
+        --genomes_per_shard ${params.microbiome_genomes_per_job} \\
+        --gpus ${gpus}
     """
 }
 
+def stubStatus(step, item, index) {
+    """
+    echo '{"step": "${step}", "item": "${item ?: ''}", "order": -1, "failed": [], "blocking": null}' > status_${step}_${index}.json
+    """
+}
+
+// A step that does the work, with --job_cpus CPUs (or the split job's own).
 process STEP {
     tag { item ? "${step} ${item.length() > 40 ? item.take(37) + '...' : item}" : step }
     cpus { ncpus as int }
@@ -59,12 +68,34 @@ process STEP {
     fasttargetCommand(step, item, after, task.cpus)
 
     stub:
-    """
-    echo '{"step": "${step}", "item": "${item ?: ''}", "order": -1, "failed": [], "blocking": null}' > status_${step}_${task.index}.json
-    """
+    stubStatus(step, item, task.index)
 }
 
-// ColabFold model for one gene: the only step that needs a GPU.
+// Steps that only plan, split, join or parse: 1 CPU. On a cluster they run on
+// the node where Nextflow runs (label 'light'), so they take none of the jobs
+// the cluster allows at the same time.
+process STEP_LIGHT {
+    label 'light'
+    tag { item ? "${step} ${item.length() > 40 ? item.take(37) + '...' : item}" : step }
+    cpus 1
+
+    input:
+    tuple val(step), val(item), val(ncpus), path(after, stageAs: 'after/*')
+
+    output:
+    tuple val(step), val(item), path('status_*.json'), emit: status
+    path '[0-9]*_*_*.pkl', arity: '0..*', emit: tables
+    tuple val(step), val(item), path('status_*.json'), path('*.txt', arity: '0..*'), emit: items
+
+    script:
+    fasttargetCommand(step, item, after, task.cpus)
+
+    stub:
+    stubStatus(step, item, task.index)
+}
+
+// ColabFold models for a batch of genes: the only step that needs a GPU. With
+// several GPUs on the node it models that many genes at a time, one per GPU.
 process STEP_GPU {
     tag { "${step} ${item}" }
     label 'gpu_process'
@@ -79,18 +110,17 @@ process STEP_GPU {
     tuple val(step), val(item), path('status_*.json'), path('*.txt', arity: '0..*'), emit: items
 
     script:
-    fasttargetCommand(step, item, after, task.cpus)
+    fasttargetCommand(step, item, after, task.cpus, params.job_gpus)
 
     stub:
-    """
-    echo '{"step": "${step}", "item": "${item ?: ''}", "order": -1, "failed": [], "blocking": null}' > status_${step}_${task.index}.json
-    """
+    stubStatus(step, item, task.index)
 }
 
 // Merge every table in the order the standalone pipeline collects them, write
 // the results directory and report the failed steps (exit 1 when there are any).
 process MERGE {
     tag 'merge'
+    label 'light'
     errorStrategy 'terminate'
     cache false
 

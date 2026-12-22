@@ -409,7 +409,7 @@ The `config.yml` file is the **central configuration file** for this repository.
        coverage_filter: 80
    ```
    In standalone mode, `cpus: 16` and `microbiome_threads_per_genome: 4` run up to four representative-genome searches concurrently. CPU affinity limits are respected.
-   Nextflow divides each catalogue into jobs of at most 250 representative genomes (`--microbiome_genomes_per_job`), runs up to five at the same time (`--microbiome_max_forks`), each with `--microbiome_shard_cpus` CPUs (default 8). Each job writes validated per-genome TSV files to the output directory; the catalogue step then consolidates them exactly as the standalone search does, so retries and `-resume` only search the genomes still missing.
+   Nextflow divides each catalogue into jobs of at most 250 representative genomes (`--microbiome_genomes_per_job`), each with `--microbiome_shard_cpus` CPUs (default 8). Each job writes validated per-genome TSV files to the output directory; the catalogue step then consolidates them exactly as the standalone search does, so retries and `-resume` only search the genomes still missing.
    - `offtarget.foldseek_human`: Set to `True` to use Foldseek for structural comparison against human proteome. **Note:** Requires both `offtarget.enabled` AND `structures.enabled` to be `True`.
 
 9. **DEG Analysis:**
@@ -730,18 +730,74 @@ conda activate fasttarget
 nextflow run nextflow/main.nf --config_file config.yml -resume
 ```
 
-On a cluster add a profile, for example `-profile slurm` (ColabFold jobs go to the GPU queue).
-
 What runs in parallel:
 
 | Work | Split into | Parameter (default) |
 |---|---|---|
-| Structure download, chains, reference check | batches of genes | `--structures_loci_per_job` (25) |
-| ColabFold | one GPU job per gene that needs a new model; genes that already have a structure never ask for a GPU | `--colabfold_cpus` (8), `--colabfold_max_forks` (3) |
-| FPocket and P2Rank | per gene batch, as soon as its ColabFold step is done | `--pockets_cpus` (2) |
+| Structure download, chains, reference check | batches of genes, several genes at a time inside each job | `--structures_loci_per_job` (25) |
+| ColabFold | GPU jobs only for the genes that need a new model, one gene per GPU of the job at a time | `--colabfold_loci_per_job` (10), `--job_gpus` (1) |
+| FPocket and P2Rank | the same gene batches, several genes at a time | `--job_cpus` |
 | Human and DEG BLAST | chunks of the proteome, joined in order (same output as one search) | `--blast_sequences_per_chunk` (500), `--blast_cpus` (4) |
-| Microbiome DIAMOND | shards of each catalogue's genomes | `--microbiome_genomes_per_job` (250), `--microbiome_shard_cpus` (8), `--microbiome_max_forks` (5) |
-| Metabolism, ligands (ChEMBL, BindingDB, AlphaFill), core genome (Roary, Panaroo, CoreCruncher), PSORTb, metadata | one job each, all at the same time | `cpus` in the YAML |
+| Microbiome DIAMOND | shards of each catalogue's genomes | `--microbiome_genomes_per_job` (250), `--microbiome_shard_cpus` (8) |
+| Metabolism, ligands (ChEMBL, BindingDB, AlphaFill), core genome (Roary, Panaroo, CoreCruncher), PSORTb, metadata | one job each, all at the same time | `--job_cpus` |
+
+`--job_cpus` defaults to `cpus` in the YAML; `--max_jobs` (10, 50 with `-profile slurm`)
+is how many jobs run at the same time. The steps that only plan, split, join or parse
+use 1 CPU.
+
+### On a SLURM cluster
+
+With `-profile slurm` every step that does the work is a SLURM job of `--job_cpus`
+CPUs (and `--job_gpus` GPUs for ColabFold); SLURM may run several of them on the same
+node. Submit the launcher from the FastTarget checkout:
+
+```bash
+NODES=node1,node2 sbatch -w node1 -p PARTITION -t 7-00:00:00 nextflow/slurm_launch.sh \
+    config.yml /path/to/output --job_cpus 4 --job_memory 16.GB
+```
+
+The launcher job runs Nextflow and the 1-CPU steps (plans, splits, joins, parsing,
+merge). `NODES` keeps the whole run on those nodes: the launcher excludes every other
+node, so the jobs share the CPUs, memory and GPUs of the nodes listed, and `-w` puts the
+launcher on one of them. Without `NODES` the jobs go to any node of the partition.
+`FASTTARGET_HOME`, `CONDA_BASE`, `CONDA_ENV` and `NEXTFLOW` can be set before `sbatch`;
+the arguments after the output path go to Nextflow. If the launcher's time limit ends
+the run, submit it again: `-resume` goes on from where it stopped.
+
+Cluster settings, all optional (default: the scheduler's):
+
+| Parameter | What |
+|---|---|
+| `--queue`, `--gpu_queue` | partition of the CPU jobs and of the ColabFold jobs |
+| `--job_cpus`, `--job_memory`, `--job_time`, `--job_gpus` | what each job asks for (default CPUs: `cpus` in the YAML) |
+| `--max_jobs` | jobs in the queue at the same time (50) |
+| `--exclude_nodes`, `--gpu_exclude_nodes` | nodes to skip, comma-separated (e.g. nodes without Singularity); `NODES` sets them |
+| `--cluster_options` | extra `sbatch` options of every job, written with `=`: `--cluster_options='--account=lab'` |
+| `--gpu_cluster_options` | how a job asks for GPUs (default `--gres=gpu:<job_gpus>`) |
+| `--light_local false` | send the 1-CPU steps to the cluster too |
+
+Settings of your own cluster can go in a file of your own, outside the repository,
+passed with `-c`:
+
+```groovy
+// my_cluster.config
+params {
+    queue      = 'cpu'
+    gpu_queue  = 'gpu'
+    job_cpus   = 4
+    job_memory = '15.GB'
+}
+```
+
+```bash
+NODES=node1,node2 sbatch -w node1 -p cpu nextflow/slurm_launch.sh config.yml /path/to/output -c my_cluster.config
+```
+
+- The repository, `databases/`, the output path and the Nextflow `work/` directory must
+  be on a disk every node sees, and the `fasttarget` environment must be available on
+  them. Use `container_engine: singularity` in the YAML when the nodes have no Docker.
+- Structure downloads, ColabFold MSAs (public server), NCBI `datasets`, AlphaFill and
+  KEGG need internet on the node that runs the step.
 
 Every job calls `python fasttarget.py --step NAME`, which runs the same function as the
 standalone pipeline (see `STEPS` in `fasttarget.py`), so a module the YAML disables does
