@@ -266,3 +266,43 @@ def test_the_breakdown_returns_none_when_the_organism_cannot_be_read(tmp_path):
     assert validate_test.reference_structure_breakdown(
         os.path.join(str(tmp_path), 'no_such_organism')
     ) is None
+
+
+# -------------------------------------------- human offtarget summary
+
+def _human_summary(path, columns):
+    os.makedirs(path, exist_ok=True)
+    rows = ['\t'.join(columns)] + ['\t'.join([gene, 'no_hit'] + [''] * (len(columns) - 2))
+                                   for gene in EXPECTED_GENES]
+    with open(os.path.join(path, 'human_offtarget_blast.tsv'), 'w') as handle:
+        handle.write('qseqid\tsseqid\tpident\n' + f'{EXPECTED_GENES[0]}\tsp|P1|HUMAN\t40.0\n')
+    for extension, separator in (('tsv', '\t'), ('csv', ',')):
+        with open(os.path.join(path, f'human_offtarget.{extension}'), 'w') as handle:
+            handle.write('\n'.join(row.replace('\t', separator) for row in rows) + '\n')
+
+
+def _human_messages(validation, key):
+    return [m for m in validation[key] if m.startswith(('✅ Human offtarget', '❌ Human offtarget'))]
+
+
+def test_the_best_hit_details_do_not_fail_the_human_summary(tmp_path):
+    """The summary gained coverage, e-value, bitscore and subject columns."""
+    path = os.path.join(str(tmp_path), 'offtarget')
+    _human_summary(path, ['gene', 'human_offtarget', 'human_offtarget_qcovhsp', 'human_offtarget_qcovs',
+                          'human_offtarget_evalue', 'human_offtarget_bitscore', 'human_offtarget_subject'])
+
+    validation = _empty_validation()
+    validate_test.check_offtarget(path, validation, expected_count=len(EXPECTED_GENES))
+
+    assert _human_messages(validation, 'failed') == []
+    assert any('rows with gene and human_offtarget' in m for m in validation['passed'])
+
+
+def test_a_human_summary_without_the_hit_column_fails(tmp_path):
+    path = os.path.join(str(tmp_path), 'offtarget')
+    _human_summary(path, ['gene', 'something_else'])
+
+    validation = _empty_validation()
+    validate_test.check_offtarget(path, validation, expected_count=len(EXPECTED_GENES))
+
+    assert any('missing column(s) human_offtarget' in m for m in validation['failed'])

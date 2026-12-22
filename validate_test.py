@@ -284,13 +284,17 @@ def check_offtarget(offtarget_dir: str, validation: dict, expected_count: int = 
             missing.append("human_offtarget.csv")
         human_errors.append(f"❌ Human offtarget: Missing/unreadable summary file(s): {', '.join(missing) if missing else 'human_offtarget.[tsv/csv]'}")
     else:
-        # checks: 2 columns, 20 rows
+        # One row per protein, with the gene and its hit status. The table also
+        # carries the coverage, e-value, bitscore and subject of the best hit, so
+        # the required columns are checked rather than an exact column count.
+        name = os.path.basename(used_path)
+        missing_columns = [c for c in ('gene', 'human_offtarget') if c not in df_human.columns]
         if df_human.shape[0] != expected_count:
-            human_errors.append(f"❌ Human offtarget: {os.path.basename(used_path)} should have {expected_count} rows, found {df_human.shape[0]}")
-        if df_human.shape[1] != 2:
-            human_errors.append(f"❌ Human offtarget: {os.path.basename(used_path)} should have 2 columns, found {df_human.shape[1]}")
-        if df_human.shape[0] == expected_count and df_human.shape[1] == 2:
-            human_passed.append(f"✅ Human offtarget: {os.path.basename(used_path)} has 2 columns and {expected_count} rows")
+            human_errors.append(f"❌ Human offtarget: {name} should have {expected_count} rows, found {df_human.shape[0]}")
+        if missing_columns:
+            human_errors.append(f"❌ Human offtarget: {name} is missing column(s) {', '.join(missing_columns)}")
+        if df_human.shape[0] == expected_count and not missing_columns:
+            human_passed.append(f"✅ Human offtarget: {name} has {expected_count} rows with gene and human_offtarget")
 
         # (opcional pero útil) si esperás columna human_offtarget:
         if "human_offtarget" in df_human.columns:
